@@ -58,9 +58,6 @@ class PublicAudit(BaseModel):
 def _authorize(token: str) -> None:
     settings = get_settings()
     expected = settings.admin_api_token
-    if not expected and settings.demo_mode:
-        return
-    expected = expected or settings.secret_key
     if not expected or not hmac.compare_digest(token, expected):
         raise HTTPException(status_code=401, detail="Invalid admin token")
 

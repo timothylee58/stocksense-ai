@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -26,18 +26,18 @@ type Summary = {
     currency?: string;
   };
   summary: {
-    equity: number;
-    cash: number;
-    market_value: number;
-    day_pnl: number;
-    day_pnl_pct: number;
-    baseline_equity: number;
-    total_pnl: number;
-    total_return_pct: number;
-    gross_exposure_pct: number;
-    position_count: number;
-    kill_switch_active: boolean;
-    snapshot_storage: string;
+    equity: number | null;
+    cash: number | null;
+    market_value: number | null;
+    day_pnl: number | null;
+    day_pnl_pct: number | null;
+    baseline_equity: number | null;
+    total_pnl: number | null;
+    total_return_pct: number | null;
+    gross_exposure_pct: number | null;
+    position_count: number | null;
+    kill_switch_active: boolean | null;
+    snapshot_storage: string | null;
     captured_at?: string | null;
   };
   positions: Array<{
@@ -45,8 +45,8 @@ type Summary = {
     quantity: number;
     market_value: number;
     allocation_pct: number;
-  }>;
-  kill_switch: { enabled: boolean; reason: string; actor: string; updated_at: string | null };
+  }> | null;
+  kill_switch: { enabled: boolean | null; reason: string; actor: string; updated_at: string | null };
   ledger: {
     total_events: number;
     decisions: number;
@@ -82,24 +82,49 @@ type Rejection = {
   event_time: string;
 };
 
+type Resource<T> =
+  | { status: "checking" | "unavailable"; data: null }
+  | { status: "ready"; data: T };
+
+async function readJson<T>(path: string, signal: AbortSignal): Promise<T> {
+  const response = await fetch(`${API_URL}${path}`, { cache: "no-store", signal });
+  if (!response.ok) throw new Error("Endpoint unavailable");
+  return response.json();
+}
+
 const GREEN = "#1F5E46";
 const RED = "#A33A31";
 const AMBER = "#8A6430";
 const BLUE = "#4251A8";
 
-function money(v: number) {
+function isNumber(v: number | null | undefined): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function money(v: number | null | undefined) {
+  if (!isNumber(v)) return "—";
   const sign = v < 0 ? "-" : "";
   return `${sign}$${Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
-function signedPct(v: number) {
-  return `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`;
+function pct(v: number | null | undefined) {
+  return isNumber(v) ? `${v.toFixed(2)}%` : "—";
 }
 
-function pnlColor(v: number) {
-  if (v > 0) return GREEN;
-  if (v < 0) return RED;
+function signedPct(v: number | null | undefined) {
+  return isNumber(v) ? `${v >= 0 ? "+" : ""}${v.toFixed(2)}%` : "—";
+}
+
+function pnlColor(v: number | null | undefined) {
+  if (isNumber(v) && v > 0) return GREEN;
+  if (isNumber(v) && v < 0) return RED;
   return "#3C3E44";
+}
+
+function pnlIcon(v: number | null | undefined) {
+  if (isNumber(v) && v > 0) return <TrendingUp size={14} />;
+  if (isNumber(v) && v < 0) return <TrendingDown size={14} />;
+  return <Activity size={14} />;
 }
 
 function clock(iso: string) {
@@ -125,12 +150,12 @@ function ChartTooltip({
   label?: string | number;
 }) {
   if (!active || !payload?.length) return null;
-  const value = Number(payload[0]?.value ?? 0);
+  const value = payload[0]?.value;
   return (
-    <div className="mono text-xs rounded-md px-3 py-2"
+    <div className="text-xs rounded-md px-3 py-2"
       style={{ background: "#FBFAF6", border: "1px solid rgba(31,94,70,0.25)", color: "#17191E" }}>
       <div style={{ color: "#6E7075" }}>{label}</div>
-      <div style={{ color: GREEN }}>{money(value)}</div>
+      <div style={{ color: GREEN }}>{money(typeof value === "number" ? value : null)}</div>
     </div>
   );
 }
@@ -145,141 +170,178 @@ function MetricCard({
   icon: React.ReactNode;
 }) {
   return (
-    <div className="metric-card px-4 py-3">
-      <div className="flex items-center justify-between">
-        <span className="mono text-[10px] tracking-widest" style={{ color: "#6E7075" }}>{label}</span>
+    <div className="metric-card min-w-0 px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <span className="text-xs tracking-wide" style={{ color: "#6E7075" }}>{label}</span>
         <span style={{ color }}>{icon}</span>
       </div>
-      <div className="orb text-xl font-bold mt-1" style={{ color }}>{value}</div>
-      <div className="mono text-[10px] mt-0.5" style={{ color: "#6E7075" }}>{sub}</div>
+      <div className="text-xl font-bold mt-1 break-words" style={{ color, fontFamily: "var(--font-newsreader, var(--font-display))" }}>{value}</div>
+      <div className="text-xs mt-0.5" style={{ color: "#6E7075" }}>{sub}</div>
     </div>
   );
 }
 
 export default function OpsPage() {
-  const [summary, setSummary] = useState<Summary | null>(null);
-  const [curve, setCurve] = useState<CurvePoint[]>([]);
-  const [rejections, setRejections] = useState<Rejection[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [portfolio, setPortfolio] = useState<Resource<Summary>>({ status: "checking", data: null });
+  const [curveResult, setCurveResult] = useState<Resource<CurvePoint[]>>({ status: "checking", data: null });
+  const [rejectedResult, setRejectedResult] = useState<Resource<Rejection[]>>({ status: "checking", data: null });
   const [loading, setLoading] = useState(true);
+  const request = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
-    try {
-      const [summaryRes, curveRes, rejectedRes] = await Promise.all([
-        fetch(`${API_URL}/api/portfolio/summary`, { cache: "no-store" }),
-        fetch(`${API_URL}/api/portfolio/equity-curve?limit=500`, { cache: "no-store" }),
-        fetch(`${API_URL}/api/portfolio/rejected?limit=25`, { cache: "no-store" }),
-      ]);
+    // Manual refresh and the timer share one owner; slow polls never overlap.
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setLoading(true);
+    setPortfolio({ status: "checking", data: null });
+    setCurveResult({ status: "checking", data: null });
+    setRejectedResult({ status: "checking", data: null });
 
-      if (!summaryRes.ok) {
-        const body = await summaryRes.json().catch(() => null);
-        const detail = body?.detail;
-        const message = typeof detail === "object" && detail !== null
-          ? `${detail.code}: ${detail.message}`
-          : detail ?? `API ${summaryRes.status}`;
-        setError(message);
-        setLoading(false);
-        return;
+    const isCurrent = () => request.current === controller && !controller.signal.aborted;
+    const publish = async <T,>(promise: Promise<T>, update: (value: Resource<T>) => void) => {
+      try {
+        const data = await promise;
+        if (isCurrent()) update({ status: "ready", data });
+      } catch {
+        if (isCurrent()) update({ status: "unavailable", data: null });
       }
+    };
+    const deadline = setTimeout(() => {
+      if (!isCurrent()) return;
+      controller.abort();
+      request.current = null;
+      setPortfolio((state) => state.status === "checking" ? { status: "unavailable", data: null } : state);
+      setCurveResult((state) => state.status === "checking" ? { status: "unavailable", data: null } : state);
+      setRejectedResult((state) => state.status === "checking" ? { status: "unavailable", data: null } : state);
+      setLoading(false);
+    }, 10_000);
+    controller.signal.addEventListener("abort", () => clearTimeout(deadline), { once: true });
 
-      const summaryBody: Summary = await summaryRes.json();
-      const curveBody: { points: CurvePoint[] } = curveRes.ok
-        ? await curveRes.json()
-        : { points: [] };
-      const rejectedBody: { rejections: Rejection[] } = rejectedRes.ok
-        ? await rejectedRes.json()
-        : { rejections: [] };
+    await Promise.all([
+      publish(readJson<Summary>("/api/portfolio/summary", controller.signal).then((body) => {
+        if (!body?.summary || !body.kill_switch || !body.account || !body.ledger) {
+          throw new Error("Summary unavailable");
+        }
+        return body;
+      }), setPortfolio),
+      publish(readJson<{ points: CurvePoint[] }>("/api/portfolio/equity-curve?limit=500", controller.signal).then((body) => {
+        if (!Array.isArray(body?.points)) throw new Error("Equity curve unavailable");
+        return body.points;
+      }), setCurveResult),
+      publish(readJson<{ rejections: Rejection[] }>("/api/portfolio/rejected?limit=25", controller.signal).then((body) => {
+        if (!Array.isArray(body?.rejections)) throw new Error("Rejected orders unavailable");
+        return body.rejections;
+      }), setRejectedResult),
+    ]);
 
-      setSummary(summaryBody);
-      setCurve(curveBody.points);
-      setRejections(rejectedBody.rejections);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reach the API");
-    } finally {
+    clearTimeout(deadline);
+    if (isCurrent()) {
+      request.current = null;
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    load();
-    const timer = setInterval(load, 30_000);
-    return () => clearInterval(timer);
+    const initial = setTimeout(() => void load(), 0);
+    const timer = setInterval(() => void load(), 30_000);
+    return () => {
+      clearTimeout(initial);
+      clearInterval(timer);
+      request.current?.abort();
+      request.current = null;
+    };
   }, [load]);
 
+  const summary = portfolio.data;
   const s = summary?.summary;
-  const killActive = summary?.kill_switch.enabled ?? false;
-  const equities = curve.map((p) => p.equity);
+  const positions = summary?.positions;
+  const curve = curveResult.data ?? [];
+  const rejections = rejectedResult.data ?? [];
+  // A recorded snapshot cannot certify the current kill-switch state.
+  const killActive = summary && !summary.stale ? summary.kill_switch.enabled : null;
+  const killLabel = portfolio.status === "checking" ? "CHECKING"
+    : portfolio.status === "unavailable" ? "UNAVAILABLE"
+      : summary?.stale ? "UNKNOWN · RECORDED DATA"
+        : killActive === true ? "ACTIVE" : killActive === false ? "CLEAR" : "UNKNOWN";
+  const killColor = killActive === true ? RED : killActive === false ? GREEN : AMBER;
+  const portfolioLabel = portfolio.status === "checking" ? "Checking portfolio…"
+    : portfolio.status === "unavailable" ? "Portfolio unavailable"
+      : summary?.stale ? "Recorded · current values unavailable" : "";
+  const equities = curve.map((p) => p.equity).filter(isNumber);
   const minEquity = equities.length ? Math.min(...equities) : 0;
   const maxEquity = equities.length ? Math.max(...equities) : 0;
   const yPad = Math.max((maxEquity - minEquity) * 0.25, maxEquity * 0.0015, 1);
   const yDomain: [number, number] = [minEquity - yPad, maxEquity + yPad];
 
   return (
-    <div className="min-h-screen" style={{ background: "#F6F4EF" }}>
-      <nav className="sticky top-0 z-40 flex items-center justify-between px-6 py-3"
+    <div className="min-h-screen tabular-nums" style={{ background: "#F6F4EF", fontFamily: "var(--font-inter, var(--font-sans))" }}>
+      <nav aria-label="Operations navigation" className="sticky top-0 z-40 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3 sm:px-6"
         style={{ background: "rgba(246,244,239,0.92)", backdropFilter: "blur(14px)", borderBottom: "1px solid rgba(31,94,70,0.06)" }}>
-        <div className="flex items-center gap-3">
-          <Link href="/" className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full" style={{ background: GREEN, boxShadow: `0 0 8px ${GREEN}` }} />
-            <span className="serif text-[15px] font-semibold leading-none" style={{ color: "#17191E" }}>StockSense <span className="mono text-[8px] tracking-[0.16em] align-middle" style={{ color: "#9C978D" }}>AI</span></span>
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+          <Link href="/" className="flex min-h-11 items-center gap-2">
+            <span className="w-2 h-2 rounded-full" style={{ background: GREEN }} />
+            <span className="serif text-lg font-semibold leading-none" style={{ color: "#17191E", fontFamily: "var(--font-newsreader, var(--font-display))" }}>StockSense <span className="text-xs tracking-[0.16em] align-middle" style={{ color: "#6E7075" }}>AI</span></span>
           </Link>
-          <span className="mono text-xs opacity-20" style={{ color: "#3C3E44" }}>/ ops</span>
-          <div className="flex items-center gap-1 ml-2">
-            <Link href="/dashboard" className="mono px-2 py-1 rounded"
-              style={{ fontSize: 9, color: "#6E7075", border: "1px solid rgba(23,25,30,0.06)" }}>
+          <span className="text-xs" style={{ color: "#6E7075" }}>/ ops</span>
+          <div className="flex basis-full flex-wrap items-center gap-2 sm:basis-auto">
+            <Link href="/dashboard" className="inline-flex min-h-11 items-center px-3 py-2 rounded text-xs"
+              style={{ color: "#6E7075", border: "1px solid rgba(23,25,30,0.12)" }}>
               DASHBOARD
             </Link>
-            <Link href="/dashboard/sentiment" className="mono px-2 py-1 rounded"
-              style={{ fontSize: 9, color: "#6E7075", border: "1px solid rgba(23,25,30,0.06)" }}>
+            <Link href="/dashboard/sentiment" className="inline-flex min-h-11 items-center px-3 py-2 rounded text-xs"
+              style={{ color: "#6E7075", border: "1px solid rgba(23,25,30,0.12)" }}>
               SENTIMENT
             </Link>
-            <Link href="/dashboard/anomalies" className="mono px-2 py-1 rounded"
-              style={{ fontSize: 9, color: "#6E7075", border: "1px solid rgba(23,25,30,0.06)" }}>
+            <Link href="/dashboard/anomalies" className="inline-flex min-h-11 items-center px-3 py-2 rounded text-xs"
+              style={{ color: "#6E7075", border: "1px solid rgba(23,25,30,0.12)" }}>
               ANOMALIES
             </Link>
-            <span className="mono px-2 py-1 rounded flex items-center gap-1"
-              style={{ fontSize: 9, color: GREEN, border: `1px solid ${GREEN}40`, background: `${GREEN}0f` }}>
-              <ShieldAlert size={10} /> OPS
+            <span aria-current="page" className="min-h-11 px-3 py-2 rounded flex items-center gap-1 text-xs"
+              style={{ color: GREEN, border: `1px solid ${GREEN}40`, background: `${GREEN}0f` }}>
+              <ShieldAlert size={14} /> OPS
             </span>
           </div>
         </div>
-        <div className="flex items-center gap-3">
-          <span className="mono text-[10px]" style={{ color: killActive ? RED : "#6E7075" }}>
-            {killActive ? "KILL SWITCH ACTIVE" : "KILL SWITCH CLEAR"}
+        <div className="flex w-full flex-wrap items-center justify-between gap-3 sm:w-auto">
+          <span className="text-xs" role="status" style={{ color: killColor }}>
+            KILL SWITCH {killLabel}
           </span>
-          <button onClick={load} disabled={loading} className="nav-btn orb text-xs font-bold px-4 py-1.5 rounded">
-            <RefreshCw size={12} className="inline mr-1.5" />{loading ? "Loading…" : "Refresh"}
+          <button onClick={() => void load()} disabled={loading} aria-busy={loading}
+            className="nav-btn min-h-11 min-w-11 text-xs font-semibold px-4 py-2 rounded disabled:cursor-wait disabled:opacity-60">
+            <RefreshCw size={14} className="inline mr-1.5" />{loading ? "Refreshing…" : "Refresh"}
           </button>
         </div>
       </nav>
 
-      <main className="max-w-7xl mx-auto px-6 py-6 space-y-5">
+      <main className="max-w-7xl mx-auto px-4 py-6 space-y-5 sm:px-6" aria-busy={loading}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h1 className="orb text-lg font-bold tracking-widest" style={{ color: "#17191E" }}>
+            <h1 className="serif text-2xl font-semibold" style={{ color: "#17191E", fontFamily: "var(--font-newsreader, var(--font-display))" }}>
               Execution control
             </h1>
-            <p className="mono text-[11px] mt-1" style={{ color: "#6E7075" }}>
+            <p className="text-xs mt-1 break-words" style={{ color: "#6E7075" }}>
               {summary
-                ? `${summary.account.account_id ?? "unknown"} · ${summary.account.trd_env ?? "SIMULATE"} · ${summary.demo ? "DEMO MODE" : "PAPER"} · snapshot ${summary.summary.snapshot_storage}`
-                : "Waiting for the account guard"}
+                ? `${summary.account.account_id || "Unknown account"} · ${summary.account.trd_env || "Unknown environment"} · ${summary.stale ? "Recorded paper data" : summary.demo ? "DEMO MODE" : "PAPER"} · snapshot ${s?.snapshot_storage ?? "unknown"}`
+                : portfolioLabel}
             </p>
           </div>
           {summary && (
-            <span className="mono text-[10px]" style={{ color: "#6E7075" }}>
+            <span className="text-xs" style={{ color: "#6E7075" }}>
               <Clock size={10} className="inline mr-1" />
               refreshed {clock(summary.generated_at)} · auto 30s
             </span>
           )}
         </div>
 
-        {error && (
-          <div className="card px-4 py-3 flex items-start gap-3" style={{ borderColor: `${RED}55`, background: `${RED}0d` }}>
-            <AlertTriangle size={16} style={{ color: RED, flexShrink: 0, marginTop: 2 }} />
+        {portfolio.status === "unavailable" && (
+          <div role="status" className="card px-4 py-3 flex items-start gap-3" style={{ borderColor: `${AMBER}55`, background: `${AMBER}0d` }}>
+            <AlertTriangle size={16} style={{ color: AMBER, flexShrink: 0, marginTop: 2 }} />
             <div>
-              <div className="mono text-xs" style={{ color: RED }}>ACCOUNT GUARD BLOCKED</div>
-              <div className="mono text-[11px] mt-1" style={{ color: "#3C3E44" }}>{error}</div>
+              <div className="text-xs" style={{ color: AMBER }}>PORTFOLIO UNAVAILABLE</div>
+              <div className="text-xs mt-1" style={{ color: "#3C3E44" }}>
+                The latest summary could not be checked. Account and kill-switch state are unknown. Refresh to retry.
+              </div>
             </div>
           </div>
         )}
@@ -288,60 +350,61 @@ export default function OpsPage() {
           <div className="card px-4 py-3 flex items-start gap-3" style={{ borderColor: `${AMBER}55`, background: `${AMBER}0d` }}>
             <ShieldAlert size={16} style={{ color: AMBER, flexShrink: 0, marginTop: 2 }} />
             <div>
-              <div className="mono text-xs" style={{ color: AMBER }}>READ-ONLY DEMO · LIVE BROKER OFFLINE</div>
-              <div className="mono text-[11px] mt-1" style={{ color: "#3C3E44" }}>
-                Showing the last recorded snapshot
+              <div className="text-xs" style={{ color: AMBER }}>Read-only · recorded paper data</div>
+              <div className="text-xs mt-1" style={{ color: "#3C3E44" }}>
                 {summary.summary.captured_at
-                  ? ` (${new Date(summary.summary.captured_at).toLocaleString("en-GB")})`
-                  : ""}
-                . Orders and agent sessions run on the local paper stack, not this deployment.
+                  ? `Showing the last recorded snapshot (${new Date(summary.summary.captured_at).toLocaleString("en-GB")}).`
+                  : "No recorded portfolio snapshot is available."}
+                {" "}Recorded values are stale; current account and kill-switch state are unavailable.
               </div>
             </div>
           </div>
         )}
 
         <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
-          <MetricCard label="EQUITY" value={s ? money(s.equity) : "—"} sub="account value"
+          <MetricCard label="EQUITY" value={money(s?.equity)} sub={portfolioLabel || "account value"}
             color="#17191E" icon={<Wallet size={14} />} />
-          <MetricCard label="CASH" value={s ? money(s.cash) : "—"} sub="available"
+          <MetricCard label="CASH" value={money(s?.cash)} sub={portfolioLabel || "available cash"}
             color={BLUE} icon={<Wallet size={14} />} />
-          <MetricCard label="DAY P&L" value={s ? `${money(s.day_pnl)} (${signedPct(s.day_pnl_pct)})` : "—"} sub="today"
-            color={s ? pnlColor(s.day_pnl) : "#3C3E44"}
-            icon={s && s.day_pnl < 0 ? <TrendingDown size={14} /> : <TrendingUp size={14} />} />
-          <MetricCard label="TOTAL P&L" value={s ? `${money(s.total_pnl)} (${signedPct(s.total_return_pct)})` : "—"} sub={s ? `baseline ${money(s.baseline_equity)}` : "since first snapshot"}
-            color={s ? pnlColor(s.total_pnl) : "#3C3E44"}
-            icon={s && s.total_pnl < 0 ? <TrendingDown size={14} /> : <TrendingUp size={14} />} />
-          <MetricCard label="EXPOSURE" value={s ? `${s.gross_exposure_pct.toFixed(2)}%` : "—"} sub={s ? `${s.position_count} positions · ${money(s.market_value)}` : "gross"}
-            color={s && s.gross_exposure_pct > 90 ? AMBER : GREEN} icon={<BarChart3 size={14} />} />
-          <MetricCard label="REJECTED" value={summary ? String(summary.ledger.rejected) : "—"} sub={summary ? `${summary.ledger.decisions} decisions · ${summary.ledger.filled} fills` : "ledger"}
-            color={summary && summary.ledger.rejected > 0 ? AMBER : GREEN} icon={<XCircle size={14} />} />
+          <MetricCard label="DAY P&L" value={s ? `${money(s.day_pnl)} (${signedPct(s.day_pnl_pct)})` : "—"} sub={portfolioLabel || "today"}
+            color={pnlColor(s?.day_pnl)} icon={pnlIcon(s?.day_pnl)} />
+          <MetricCard label="TOTAL P&L" value={s ? `${money(s.total_pnl)} (${signedPct(s.total_return_pct)})` : "—"} sub={portfolioLabel || `baseline ${money(s?.baseline_equity)}`}
+            color={pnlColor(s?.total_pnl)} icon={pnlIcon(s?.total_pnl)} />
+          <MetricCard label="EXPOSURE" value={pct(s?.gross_exposure_pct)} sub={portfolioLabel || `${s?.position_count ?? "Unknown"} positions · ${money(s?.market_value)}`}
+            color={isNumber(s?.gross_exposure_pct) ? s.gross_exposure_pct > 90 ? AMBER : GREEN : "#6E7075"} icon={<BarChart3 size={14} />} />
+          <MetricCard label="REJECTED" value={summary ? String(summary.ledger.rejected) : "—"} sub={summary ? `${summary.ledger.decisions} decisions · ${summary.ledger.filled} fills` : portfolioLabel}
+            color={summary ? summary.ledger.rejected > 0 ? AMBER : GREEN : "#6E7075"} icon={<XCircle size={14} />} />
         </div>
 
-        <section className="card px-4 py-4">
-          <div className="flex items-center justify-between mb-3">
+        <section className="card min-w-0 px-4 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div className="flex items-center gap-2">
               <Activity size={14} style={{ color: GREEN }} />
               <span className="orb text-xs font-bold tracking-widest" style={{ color: "#17191E" }}>EQUITY CURVE</span>
             </div>
-            <span className="mono text-[10px]" style={{ color: "#6E7075" }}>
-              {curve.length} snapshot{curve.length === 1 ? "" : "s"} · baseline {s ? money(s.baseline_equity) : "—"}
+            <span className="text-xs" style={{ color: "#6E7075" }}>
+              {curveResult.status === "ready"
+                ? `${curve.length} snapshot${curve.length === 1 ? "" : "s"} · baseline ${money(s?.baseline_equity)}`
+                : curveResult.status === "checking" ? "Checking snapshots…" : "Snapshots unavailable"}
             </span>
           </div>
           <div style={{ height: 280 }}>
-            {curve.length === 0 ? (
-              <div className="h-full flex items-center justify-center mono text-xs" style={{ color: "#6E7075" }}>
-                No snapshots yet — the first summary read records one.
+            {curveResult.status !== "ready" || curve.length === 0 ? (
+              <div className="h-full flex items-center justify-center text-xs text-center" role="status" style={{ color: "#6E7075" }}>
+                {curveResult.status === "checking" ? "Checking equity curve…"
+                  : curveResult.status === "unavailable" ? "Equity curve unavailable. Refresh to retry."
+                    : "No recorded snapshots available. This view does not create snapshots."}
               </div>
             ) : (
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={curve} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
                   <CartesianGrid stroke="rgba(23,25,30,0.05)" vertical={false} />
                   <XAxis dataKey="captured_at" tickFormatter={chartLabel}
-                    tick={{ fill: "#6E7075", fontSize: 9 }} axisLine={false} tickLine={false} minTickGap={32} />
+                    tick={{ fill: "#6E7075", fontSize: 12 }} axisLine={false} tickLine={false} minTickGap={32} />
                   <YAxis domain={yDomain} tickFormatter={(v: number) => `$${(v / 1000).toFixed(1)}k`}
-                    tick={{ fill: "#6E7075", fontSize: 9 }} axisLine={false} tickLine={false} width={54} />
+                    tick={{ fill: "#6E7075", fontSize: 12 }} axisLine={false} tickLine={false} width={54} />
                   <Tooltip content={<ChartTooltip />} />
-                  {s && (
+                  {isNumber(s?.baseline_equity) && (
                     <ReferenceLine y={s.baseline_equity} stroke="rgba(138,100,48,0.45)" strokeDasharray="4 4" />
                   )}
                   <Line type="monotone" dataKey="equity" stroke={GREEN} strokeWidth={2} dot={false}
@@ -353,17 +416,21 @@ export default function OpsPage() {
         </section>
 
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
-          <section className="card px-4 py-4">
-            <div className="flex items-center justify-between mb-3">
+          <section className="card min-w-0 px-4 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <span className="orb text-xs font-bold tracking-widest" style={{ color: "#17191E" }}>OPEN POSITIONS</span>
-              <span className="mono text-[10px]" style={{ color: "#6E7075" }}>{summary?.positions.length ?? 0}</span>
+              <span className="text-xs" style={{ color: "#6E7075" }}>{positions ? `${positions.length}${summary?.stale ? " recorded" : ""}` : "Unknown"}</span>
             </div>
-            {!summary || summary.positions.length === 0 ? (
-              <div className="mono text-xs py-8 text-center" style={{ color: "#6E7075" }}>
-                {summary?.stale ? "Positions unavailable — broker offline." : "Flat — no open positions."}
+            {!positions || positions.length === 0 ? (
+              <div className="text-xs py-8 text-center" role="status" style={{ color: "#6E7075" }}>
+                {portfolio.status === "checking" ? "Checking positions…"
+                  : !positions ? "Positions unavailable — no verified position data."
+                    : summary?.stale ? "No positions in the recorded snapshot; current positions unknown."
+                      : "Flat — no open positions."}
               </div>
             ) : (
-              <table className="w-full mono text-[11px]">
+              <div className="overflow-x-auto">
+              <table className="w-full text-xs">
                 <thead>
                   <tr style={{ color: "#6E7075" }}>
                     <th className="text-left font-normal pb-2">TICKER</th>
@@ -373,7 +440,7 @@ export default function OpsPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {summary.positions.map((p) => (
+                  {positions.map((p) => (
                     <tr key={p.ticker} style={{ borderTop: "1px solid rgba(23,25,30,0.04)" }}>
                       <td className="py-2" style={{ color: GREEN }}>{p.ticker}</td>
                       <td className="py-2 text-right" style={{ color: "#3C3E44" }}>{p.quantity.toLocaleString()}</td>
@@ -385,9 +452,10 @@ export default function OpsPage() {
                   ))}
                 </tbody>
               </table>
+              </div>
             )}
             {summary && (
-              <div className="mt-4 pt-3 grid grid-cols-4 gap-2" style={{ borderTop: "1px solid rgba(23,25,30,0.05)" }}>
+              <div className="mt-4 pt-3 grid grid-cols-2 gap-2 sm:grid-cols-4" style={{ borderTop: "1px solid rgba(23,25,30,0.05)" }}>
                 {[
                   ["APPROVED", summary.ledger.approved, GREEN],
                   ["REJECTED", summary.ledger.rejected, AMBER],
@@ -395,7 +463,7 @@ export default function OpsPage() {
                   ["FAILED", summary.ledger.failed, RED],
                 ].map(([label, value, color]) => (
                   <div key={String(label)}>
-                    <div className="mono text-[9px]" style={{ color: "#6E7075" }}>{label}</div>
+                    <div className="text-xs" style={{ color: "#6E7075" }}>{label}</div>
                     <div className="orb text-sm font-bold" style={{ color: String(color) }}>{String(value)}</div>
                   </div>
                 ))}
@@ -403,21 +471,26 @@ export default function OpsPage() {
             )}
           </section>
 
-          <section className="card px-4 py-4">
-            <div className="flex items-center justify-between mb-3">
+          <section className="card min-w-0 px-4 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <div className="flex items-center gap-2">
                 <XCircle size={14} style={{ color: AMBER }} />
                 <span className="orb text-xs font-bold tracking-widest" style={{ color: "#17191E" }}>REJECTED ORDERS</span>
               </div>
-              <span className="mono text-[10px]" style={{ color: "#6E7075" }}>latest {rejections.length}</span>
+              <span className="text-xs" style={{ color: "#6E7075" }}>
+                {rejectedResult.status === "ready" ? `latest ${rejections.length}`
+                  : rejectedResult.status === "checking" ? "Checking…" : "Unavailable"}
+              </span>
             </div>
-            {rejections.length === 0 ? (
-              <div className="mono text-xs py-8 text-center" style={{ color: "#6E7075" }}>
-                No rejections recorded. Every blocked order appears here with its reason codes.
+            {rejectedResult.status !== "ready" || rejections.length === 0 ? (
+              <div className="text-xs py-8 text-center" role="status" style={{ color: "#6E7075" }}>
+                {rejectedResult.status === "checking" ? "Checking rejected orders…"
+                  : rejectedResult.status === "unavailable" ? "Rejected orders unavailable. Refresh to retry."
+                    : "No rejections recorded. Blocked orders appear here with their reason codes."}
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full mono text-[11px]">
+                <table className="w-full text-xs">
                   <thead>
                     <tr style={{ color: "#6E7075" }}>
                       <th className="text-left font-normal pb-2">TIME</th>
@@ -439,7 +512,7 @@ export default function OpsPage() {
                           <div className="flex flex-wrap gap-1">
                             {r.reason_codes.map((code) => (
                               <span key={code} className="px-1.5 py-0.5 rounded"
-                                style={{ fontSize: 9, color: AMBER, background: `${AMBER}14`, border: `1px solid ${AMBER}33` }}>
+                                style={{ fontSize: 12, color: AMBER, background: `${AMBER}14`, border: `1px solid ${AMBER}33` }}>
                                 {code}
                               </span>
                             ))}
@@ -456,10 +529,10 @@ export default function OpsPage() {
 
         {killActive && summary && (
           <div className="card px-4 py-3" style={{ borderColor: `${RED}44`, background: `${RED}0a` }}>
-            <div className="mono text-[11px]" style={{ color: RED }}>
-              KILL SWITCH ACTIVE — buys are blocked, sells remain allowed to flatten.
+            <div className="text-xs" style={{ color: RED }}>
+              KILL SWITCH ACTIVE — buys are blocked. Sells remain subject to pending-order and held-position guards.
             </div>
-            <div className="mono text-[10px] mt-1" style={{ color: "#3C3E44" }}>
+            <div className="text-xs mt-1" style={{ color: "#3C3E44" }}>
               {summary.kill_switch.reason || "no reason recorded"} · set by {summary.kill_switch.actor || "unknown"}
             </div>
           </div>

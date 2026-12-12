@@ -183,7 +183,8 @@ def train_pipeline(ticker: str, n_trials: int = 50, use_mlflow: bool = False, de
     settings = get_settings()
 
     # ── 1. Data ───────────────────────────────────────────────────────────────
-    if demo or settings.demo_mode:
+    synthetic = bool(demo or settings.demo_mode)
+    if synthetic:
         logger.info("DEMO_MODE: using synthetic training data for %s", ticker)
         df = _make_demo_df(n=500)
     else:
@@ -243,6 +244,22 @@ def train_pipeline(ticker: str, n_trials: int = 50, use_mlflow: bool = False, de
     final_model.save_model(mp)
     logger.info("Model saved → %s", mp)
 
+    # The artefact alone cannot tell a real fit from a _make_demo_df fit — that
+    # silence is what let a synthetic model pose as a trained one.
+    from app.core.model_provenance import write_provenance
+    sidecar = write_provenance(
+        mp,
+        data_source="synthetic-demo" if synthetic else "real-market",
+        rows=len(X_tr),
+        n_features=X.shape[1],
+        ticker=ticker,
+        evidence=("_make_demo_df() synthetic OHLCV" if synthetic
+                  else f"_fetch_data({ticker.upper()})"),
+    )
+    logger.info("Provenance → %s [%s rows=%d features=%d]",
+                sidecar.name, "synthetic-demo" if synthetic else "real-market",
+                len(X_tr), X.shape[1])
+
     # ── 5. Evaluate on held-out test set ─────────────────────────────────────
     proba_te = final_model.predict_proba(X_te)[:, 1]
     test_auc = roc_auc_score(y_te, proba_te)
@@ -252,7 +269,7 @@ def train_pipeline(ticker: str, n_trials: int = 50, use_mlflow: bool = False, de
 
     # ── 6. LSTM with Huber loss ───────────────────────────────────────────────
     lstm_meta: dict = {}
-    if not demo and not settings.demo_mode:
+    if not synthetic:
         try:
             from app.ml.models.lstm import train_lstm
             lstm_meta = train_lstm(df, ticker)

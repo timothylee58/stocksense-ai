@@ -122,6 +122,16 @@ jobs:
               core.setFailed('master advanced during validation; wait for CI on the new revision');
             }
 
+      - name: Require public read-only settings before publishing
+        env:
+          SERVICE_ARN: ${{ secrets.APP_RUNNER_SERVICE_ARN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          aws apprunner describe-service --service-arn "$SERVICE_ARN" \
+            --query Service.SourceConfiguration --output json > "$RUNNER_TEMP/source-check.json"
+          python stocksense-ai/backend/scripts/prepare_app_runner_release.py "$RUNNER_TEMP/source-check.json"
+
       - name: Push immutable checked image (never latest)
         id: build-image
         env:
@@ -151,15 +161,14 @@ jobs:
           IMAGE_DIGEST: ${{ steps.build-image.outputs.image }}
         run: |
           set -euo pipefail
+          umask 077
           aws apprunner describe-service --service-arn "$SERVICE_ARN" \
             --query Service.SourceConfiguration --output json > "$RUNNER_TEMP/source-before.json"
-          jq -e '.ImageRepository.ImageRepositoryType == "ECR"' "$RUNNER_TEMP/source-before.json" > /dev/null
+          python stocksense-ai/backend/scripts/prepare_app_runner_release.py \
+            "$RUNNER_TEMP/source-before.json" "$RUNNER_TEMP/source-after.json" "$IMAGE_DIGEST"
           previous=$(jq -r '.ImageRepository.ImageIdentifier' "$RUNNER_TEMP/source-before.json")
           echo "Previous backend image (rollback): $previous" >> "$GITHUB_STEP_SUMMARY"
           echo "Checked replacement: $IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
-          # Preserve credentials, port, environment and other existing settings.
-          jq --arg image "$IMAGE_DIGEST" '.ImageRepository.ImageIdentifier = $image' \
-            "$RUNNER_TEMP/source-before.json" > "$RUNNER_TEMP/source-after.json"
           aws apprunner update-service --service-arn "$SERVICE_ARN" \
             --source-configuration "file://$RUNNER_TEMP/source-after.json" \
             --query OperationId --output text

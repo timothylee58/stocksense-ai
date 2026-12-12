@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -41,7 +42,7 @@ def _row(
         "equity": equity,
         "cash": cash,
         "market_value": market_value,
-        "day_pnl": float(portfolio.day_pnl),
+        "day_pnl": float(portfolio.day_pnl) if portfolio.day_pnl is not None else None,
         "gross_exposure_pct": round(market_value / max(equity, 1e-9) * 100.0, 4),
         "position_count": len(portfolio.positions),
         "kill_switch_active": 1 if kill_switch.enabled else 0,
@@ -92,8 +93,9 @@ def _normalise(record: dict) -> dict:
     if "kill_switch_active" in out:
         out["kill_switch_active"] = bool(out["kill_switch_active"])
     for key in ("equity", "cash", "market_value", "day_pnl", "gross_exposure_pct"):
-        if key in out:
-            out[key] = float(out[key])
+        if key in out and out[key] is not None:
+            value = float(out[key])
+            out[key] = value if math.isfinite(value) else None
     if "position_count" in out:
         out["position_count"] = int(out["position_count"])
     out.pop("ingested_at", None)

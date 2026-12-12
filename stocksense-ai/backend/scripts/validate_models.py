@@ -1,10 +1,11 @@
 """Fail closed on incomplete/incompatible *trusted* serving bundles. Never trains.
 
-The default manifest is the US prediction dashboard universe (core/stocks.py),
-agent challenge universe, and service default_tickers (core/config.py), read via
-AST, without importing settings or dotenv. Quote-only MY/SG lists are not claims
-of trained prediction coverage. MODEL_TICKERS can add coverage, not silently drop
-advertised predictions; narrowing coverage requires changing the product first.
+Defaults come only from core/model_coverage.py: forecast and direction are
+separate pipelines with separate artifacts. Quote/ingestion universes and file
+presence never declare trained coverage. Pipeline-specific manifests may extend,
+but cannot drop declared coverage. Legacy MODEL_TICKERS/--tickers applies to both
+pipelines; 'advertised' resolves each pipeline's own defaults. Extensions validate
+extra artifacts, but do not change the API's declared support.
 
 --check-files-only is an offline inventory, NOT a release gate. Deserialization
 requires --trusted-artifacts and must run in the target Linux CPU image. Pickles
@@ -13,7 +14,6 @@ can execute code: the caller must authenticate the artifact source beforehand.
 from __future__ import annotations
 
 import argparse
-import ast
 import importlib.metadata
 import json
 import os
@@ -25,6 +25,11 @@ import warnings
 
 
 BACKEND = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND))
+from app.core.model_coverage import (  # noqa: E402
+    PIPELINE_TICKERS, artifact_names, invalid_artifacts,
+)
+
 VERSIONS = {
     "torch": "2.15.0",
     "xgboost": "3.4.1",
@@ -43,43 +48,33 @@ def parse_tickers(raw: str) -> tuple[str, ...]:
     return tickers
 
 
-def _literal(path: Path, name: str):
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
-            return ast.literal_eval(node.value)
-    raise ValueError(f"Cannot discover advertised manifest: {path}:{name}")
+def advertised_tickers(pipeline: str) -> tuple[str, ...]:
+    return PIPELINE_TICKERS[pipeline]
 
 
-def advertised_tickers(backend: Path = BACKEND) -> tuple[str, ...]:
-    stocks = _literal(backend / "app/core/stocks.py", "STOCK_UNIVERSE")
-    tickers = [symbol.removeprefix("US.") for symbol, info in stocks.items() if info["market"] == "US"]
-    for setting in ("challenge_universe", "default_tickers"):
-        tickers.extend(_literal(backend / "app/core/config.py", setting))
-    return parse_tickers(",".join(tickers))
-
-
-def resolve_tickers(raw: str, backend: Path = BACKEND) -> tuple[str, ...]:
-    advertised = advertised_tickers(backend)
+def resolve_tickers(raw: str, pipeline: str) -> tuple[str, ...]:
+    advertised = advertised_tickers(pipeline)
     if raw == "advertised":
         return advertised
     tickers = parse_tickers(raw)
     missing = sorted(set(advertised) - set(tickers))
     if missing:
-        raise ValueError("Manifest omits advertised tickers: " + ", ".join(missing))
+        raise ValueError(f"Manifest omits advertised {pipeline} tickers: " + ", ".join(missing))
     return tickers
 
 
-def validate_files(models_dir: Path, tickers: tuple[str, ...]) -> tuple[Path, ...]:
-    tickers = parse_tickers(",".join(tickers))
+def validate_files(
+    models_dir: Path, forecast_tickers: tuple[str, ...], direction_tickers: tuple[str, ...],
+) -> tuple[Path, ...]:
     files = tuple(
         models_dir / name
-        for ticker in tickers
-        for name in (f"{ticker}_lstm.pt", f"{ticker}_lstm_scaler.pkl", f"{ticker}_xgb.pkl", f"xgb_{ticker}.json")
+        for pipeline, tickers in (("forecast", forecast_tickers), ("direction", direction_tickers))
+        for ticker in parse_tickers(",".join(tickers))
+        for name in artifact_names(pipeline, ticker)
     )
-    invalid = [str(p) for p in files if p.is_symlink() or not p.is_file() or p.stat().st_size == 0]
+    invalid = invalid_artifacts(files)
     if invalid:
-        raise ValueError("Missing, empty or symlink model artifacts:\n" + "\n".join(invalid))
+        raise ValueError("Missing, empty or symlink model artifacts:\n" + "\n".join(map(str, invalid)))
     return files
 
 
@@ -117,7 +112,9 @@ def validate_runtime() -> dict[str, str]:
     return {name: versions.get("xgboost-cpu" if name == "xgboost" else name) for name in VERSIONS}
 
 
-def load_bundle(models_dir: Path, tickers: tuple[str, ...]) -> None:
+def load_bundle(
+    models_dir: Path, forecast_tickers: tuple[str, ...], direction_tickers: tuple[str, ...],
+) -> None:
     """Use the serving classes and feature schemas; no data fetch, app startup or fit."""
     import joblib
     import numpy as np
@@ -145,7 +142,7 @@ def load_bundle(models_dir: Path, tickers: tuple[str, ...]) -> None:
     torch.set_num_threads(1)
     with warnings.catch_warnings():
         warnings.simplefilter("error", InconsistentVersionWarning)
-        for ticker in tickers:
+        for ticker in forecast_tickers:
             try:
                 checkpoint = torch.load(models_dir / f"{ticker}_lstm.pt", map_location="cpu", weights_only=True)
                 cols = checkpoint["cols"]
@@ -173,13 +170,17 @@ def load_bundle(models_dir: Path, tickers: tuple[str, ...]) -> None:
                 if set(labels) != {"BUY", "HOLD", "SELL"}:
                     raise ValueError("Invalid /predict XGB label encoder")
                 _probabilities(probabilities, 3)
+            except Exception as exc:
+                raise ValueError(f"forecast {ticker}: artifact loading/inference failed: {exc}") from exc
 
+        for ticker in direction_tickers:
+            try:
                 pipeline = xgb.XGBClassifier()
                 pipeline.load_model(models_dir / f"xgb_{ticker}.json")
                 probabilities = pipeline.predict_proba(np.zeros((1, len(DIRECTION_FEATURES)), dtype=np.float64))
                 _probabilities(probabilities, 2)
             except Exception as exc:
-                raise ValueError(f"{ticker}: artifact loading/inference failed: {exc}") from exc
+                raise ValueError(f"direction {ticker}: artifact loading/inference failed: {exc}") from exc
 
 
 def _probabilities(values, classes: int) -> None:
@@ -192,19 +193,33 @@ def _probabilities(values, classes: int) -> None:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--models-dir", type=Path, default=BACKEND / "models")
-    parser.add_argument("--tickers", default=os.environ.get("MODEL_TICKERS", "advertised"))
+    parser.add_argument("--tickers", default=os.environ.get("MODEL_TICKERS", "advertised"),
+                        help="Legacy manifest for both pipelines; advertised uses separate defaults")
+    parser.add_argument("--forecast-tickers", default=os.environ.get("FORECAST_MODEL_TICKERS"))
+    parser.add_argument("--direction-tickers", default=os.environ.get("DIRECTION_MODEL_TICKERS"))
     parser.add_argument("--check-files-only", action="store_true", help="Inventory only; not proof of loadability")
     parser.add_argument("--trusted-artifacts", action="store_true", help="Authorize loading trusted pre-trained pickles")
     args = parser.parse_args(argv)
     try:
-        tickers = resolve_tickers(args.tickers)
-        files = validate_files(args.models_dir, tickers)
-        report = {"tickers": tickers, "artifact_count": len(files), "validation": "files-only"}
+        manifests = {
+            pipeline: resolve_tickers(raw if raw is not None else args.tickers, pipeline)
+            for pipeline, raw in (("forecast", args.forecast_tickers), ("direction", args.direction_tickers))
+        }
+        forecast_tickers, direction_tickers = manifests["forecast"], manifests["direction"]
+        files = validate_files(args.models_dir, forecast_tickers, direction_tickers)
+        report = {
+            "pipelines": {
+                pipeline: {"tickers": tickers,
+                           "artifact_count": sum(len(artifact_names(pipeline, ticker)) for ticker in tickers)}
+                for pipeline, tickers in manifests.items()
+            },
+            "artifact_count": len(files), "validation": "files-only",
+        }
         if not args.check_files_only:
             if not args.trusted_artifacts:
                 raise ValueError("Loading requires --trusted-artifacts; never deserialize an untrusted bundle")
             report["versions"] = validate_runtime()
-            load_bundle(args.models_dir.resolve(), tickers)
+            load_bundle(args.models_dir.resolve(), forecast_tickers, direction_tickers)
             report["validation"] = "loaded-cpu"
         print(json.dumps(report, sort_keys=True))
         return 0

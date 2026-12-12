@@ -130,7 +130,12 @@ def test_isolation_forest_inference_never_trains(monkeypatch, tmp_path):
     assert not out["is_anomaly"].any()
 
 
-def test_prediction_confidence_is_bounded_and_logits_free(monkeypatch):
+def test_prediction_confidence_is_bounded_and_logits_free(monkeypatch, tmp_path):
+    # Inventory only: inference below is mocked; these files are never loaded.
+    monkeypatch.setattr(predictor.settings, "models_dir", str(tmp_path))
+    for suffix in ("lstm.pt", "lstm_scaler.pkl", "xgb.pkl"):
+        (tmp_path / f"AAPL_{suffix}").write_bytes(b"inventory only; never deserialize")
+
     async def fake_fetch(_ticker):
         return _frame()
 

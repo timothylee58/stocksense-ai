@@ -20,14 +20,14 @@ const C = {
 
 type RunRow = {
   run_id: string;
-  phase: string;
+  phase?: string | null;
   status: string;
-  recorded_at: string;
+  recorded_at?: string | null;
   strategy_version: string;
 };
 
 type Reconciliation = {
-  ok: boolean;
+  ok: boolean | null;
   matched: number;
   ledger_executions: number;
   broker_orders: number;
@@ -35,7 +35,24 @@ type Reconciliation = {
   checked_at: string;
 };
 
-type JournalVerify = { hash_chain_ok: boolean; breaks: string[] };
+type JournalVerify = { hash_chain_ok: boolean | null; breaks: string[] };
+
+type Resource<T> =
+  | { status: "checking" | "unavailable"; data: null }
+  | { status: "ready"; data: T };
+
+type Health = "checking" | "ok" | "broken" | "unavailable";
+
+async function readJson<T>(path: string, signal: AbortSignal): Promise<T> {
+  const response = await fetch(`${API_URL}${path}`, { cache: "no-store", signal });
+  if (!response.ok) throw new Error("Endpoint unavailable");
+  return response.json();
+}
+
+function health(status: Resource<unknown>["status"], ok: boolean | null | undefined): Health {
+  if (status !== "ready") return status;
+  return ok === true ? "ok" : ok === false ? "broken" : "unavailable";
+}
 
 const STATUS_COLOR: Record<string, string> = {
   completed: C.accent,
@@ -44,19 +61,21 @@ const STATUS_COLOR: Record<string, string> = {
   aborted: C.danger,
 };
 
-function Chip({ label, ok, detail }: { label: string; ok: boolean; detail?: string }) {
-  const color = ok ? C.accent : C.danger;
+function Chip({ label, state, detail }: { label: string; state: Health; detail?: string }) {
+  const color = state === "ok" ? C.accent : state === "broken" ? C.danger : C.warn;
+  const background = state === "ok" ? C.accentSoft : state === "broken" ? C.dangerSoft : C.warnSoft;
   return (
     <div
-      className="flex items-center gap-2 rounded-xl px-3 py-2"
-      style={{ background: ok ? C.accentSoft : C.dangerSoft, border: `1px solid ${C.line}` }}
+      role="status"
+      className="flex flex-wrap items-center gap-2 rounded-xl px-3 py-2"
+      style={{ background, border: `1px solid ${C.line}` }}
     >
-      <span className="h-1.5 w-1.5 rounded-full" style={{ background: color }} />
-      <span className="mono text-[10px] uppercase tracking-[0.08em]" style={{ color }}>
+      <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: color }} />
+      <span className="text-xs" style={{ color }}>
         {label}
       </span>
       {detail && (
-        <span className="mono text-[10px]" style={{ color: C.muted }}>
+        <span className="text-xs" style={{ color: C.muted }}>
           {detail}
         </span>
       )}
@@ -65,118 +84,158 @@ function Chip({ label, ok, detail }: { label: string; ok: boolean; detail?: stri
 }
 
 export default function AgentOpsPanel() {
-  const [runs, setRuns] = useState<RunRow[]>([]);
-  const [recon, setRecon] = useState<Reconciliation | null>(null);
-  const [chain, setChain] = useState<JournalVerify | null>(null);
-  const [reconUnavailable, setReconUnavailable] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [runsResult, setRunsResult] = useState<Resource<RunRow[]>>({ status: "checking", data: null });
+  const [reconResult, setReconResult] = useState<Resource<Reconciliation>>({ status: "checking", data: null });
+  const [chainResult, setChainResult] = useState<Resource<JournalVerify>>({ status: "checking", data: null });
 
   useEffect(() => {
     let alive = true;
+    let current: AbortController | null = null;
     const load = async () => {
-      try {
-        const [runsRes, reconRes, chainRes] = await Promise.all([
-          fetch(`${API_URL}/api/agents/runs?limit=5`),
-          fetch(`${API_URL}/api/agents/reconciliation`),
-          fetch(`${API_URL}/api/agents/journal/verify`),
-        ]);
-        if (!alive) return;
-        if (!runsRes.ok || !chainRes.ok) {
-          throw new Error(`agent API returned ${runsRes.status}/${chainRes.status}`);
+      // Do not let a slow poll overlap and overwrite a later result.
+      if (!alive || current) return;
+      const controller = new AbortController();
+      current = controller;
+      setRunsResult({ status: "checking", data: null });
+      setReconResult({ status: "checking", data: null });
+      setChainResult({ status: "checking", data: null });
+
+      const isCurrent = () => alive && current === controller && !controller.signal.aborted;
+      const publish = async <T,>(promise: Promise<T>, update: (value: Resource<T>) => void) => {
+        try {
+          const data = await promise;
+          if (isCurrent()) update({ status: "ready", data });
+        } catch {
+          if (isCurrent()) update({ status: "unavailable", data: null });
         }
-        const runsJson = await runsRes.json();
-        const chainJson: JournalVerify = await chainRes.json();
-        setRuns(runsJson.runs ?? []);
-        setChain(chainJson);
-        setReconUnavailable(!reconRes.ok);
-        setRecon(reconRes.ok ? await reconRes.json() : null);
-        setError(null);
-      } catch (e) {
-        if (alive) setError(e instanceof Error ? e.message : "Agent operations unavailable");
-      }
+      };
+      const deadline = setTimeout(() => {
+        if (!isCurrent()) return;
+        controller.abort();
+        current = null;
+        setRunsResult((state) => state.status === "checking" ? { status: "unavailable", data: null } : state);
+        setReconResult((state) => state.status === "checking" ? { status: "unavailable", data: null } : state);
+        setChainResult((state) => state.status === "checking" ? { status: "unavailable", data: null } : state);
+      }, 10_000);
+      controller.signal.addEventListener("abort", () => clearTimeout(deadline), { once: true });
+
+      await Promise.all([
+        publish(readJson<{ runs: RunRow[] }>("/api/agents/runs?limit=5", controller.signal).then((body) => {
+          if (!Array.isArray(body?.runs)) throw new Error("Sessions unavailable");
+          return body.runs;
+        }), setRunsResult),
+        publish(readJson<Reconciliation>("/api/agents/reconciliation", controller.signal).then((body) => {
+          if (typeof body?.ok !== "boolean" || !Array.isArray(body.breaks)) {
+            throw new Error("Reconciliation unavailable");
+          }
+          return body;
+        }), setReconResult),
+        publish(readJson<JournalVerify>("/api/agents/journal/verify", controller.signal).then((body) => {
+          if (typeof body?.hash_chain_ok !== "boolean" || !Array.isArray(body.breaks)) {
+            throw new Error("Journal verification unavailable");
+          }
+          return body;
+        }), setChainResult),
+      ]);
+
+      clearTimeout(deadline);
+      if (isCurrent()) current = null;
     };
-    load();
-    const timer = setInterval(load, 30_000);
+    const initial = setTimeout(() => void load(), 0);
+    const timer = setInterval(() => void load(), 30_000);
     return () => {
       alive = false;
+      current?.abort();
+      clearTimeout(initial);
       clearInterval(timer);
     };
   }, []);
 
+  const runs = runsResult.data ?? [];
+  const recon = reconResult.data;
+  const chain = chainResult.data;
+  const reconHealth = health(reconResult.status, recon?.ok);
+  const chainHealth = health(chainResult.status, chain?.hash_chain_ok);
+  const unavailable = [
+    runsResult.status === "unavailable" ? "Agent sessions" : null,
+    reconHealth === "unavailable" ? "Reconciliation" : null,
+    chainHealth === "unavailable" ? "Journal verification" : null,
+  ].filter(Boolean);
   const breaks = [...(recon?.breaks ?? []), ...(chain?.breaks ?? [])];
 
   return (
-    <div className="card p-5">
+    <div className="card min-w-0 p-5 tabular-nums" style={{ fontFamily: "var(--font-inter, var(--font-sans))" }}>
       <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h3 className="serif text-[17px] font-semibold">Agent operations</h3>
+          <h3 className="serif text-[17px] font-semibold" style={{ fontFamily: "var(--font-newsreader, var(--font-display))" }}>Agent operations</h3>
           <p className="mt-1 text-[12px]" style={{ color: C.muted }}>
-            Paper-only run loop · decisions ledgered · orders reconciled against the broker
+            Recorded paper sessions · ledger and reconciliation checks · refresh every 30s
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Chip
-            label={recon?.ok ? "Reconciliation OK" : "Reconciliation break"}
-            ok={!!recon?.ok}
-            detail={
-              recon
-                ? `${recon.matched}/${recon.ledger_executions} matched`
-                : reconUnavailable
-                  ? "unavailable"
-                  : undefined
-            }
+            label={reconHealth === "ok" ? "Reconciliation OK"
+              : reconHealth === "broken" ? "Reconciliation break"
+                : reconHealth === "checking" ? "Reconciliation checking" : "Reconciliation unavailable"}
+            state={reconHealth}
+            detail={recon && Number.isFinite(recon.matched) && Number.isFinite(recon.ledger_executions)
+              ? `${recon.matched}/${recon.ledger_executions} matched` : undefined}
           />
           <Chip
-            label={chain?.hash_chain_ok ? "Journal chain OK" : "Journal chain broken"}
-            ok={!!chain?.hash_chain_ok}
+            label={chainHealth === "ok" ? "Journal chain OK"
+              : chainHealth === "broken" ? "Journal chain broken"
+                : chainHealth === "checking" ? "Journal chain checking" : "Journal chain unavailable"}
+            state={chainHealth}
             detail={chain ? `${chain.breaks.length} breaks` : undefined}
           />
         </div>
       </div>
 
-      {error && (
+      {unavailable.length > 0 && (
         <div
-          className="mb-4 rounded-lg px-3 py-2 text-[12px]"
+          role="status"
+          className="mb-4 rounded-lg px-3 py-2 text-xs"
           style={{ background: C.warnSoft, color: C.warn, border: `1px solid ${C.line}` }}
         >
-          {error} — start the backend and run a shadow or paper session.
+          {unavailable.join(" · ")} unavailable. Retrying on the next poll; previous results are not current verification.
         </div>
       )}
 
-      {runs.length === 0 && !error ? (
-        <p className="text-[12px]" style={{ color: C.faint }}>
-          No agent sessions yet. Run <span className="mono">POST /api/agents/run</span> with phase
-          <span className="mono"> shadow</span> to populate the journal.
+      {runsResult.status !== "ready" || runs.length === 0 ? (
+        <p className="text-xs" role="status" style={{ color: C.muted }}>
+          {runsResult.status === "checking" ? "Checking agent sessions…"
+            : runsResult.status === "unavailable" ? "Agent sessions unavailable."
+              : "No agent sessions recorded."}
         </p>
       ) : (
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left">
             <thead>
-              <tr className="mono text-[9px] uppercase tracking-[0.12em]" style={{ color: C.faint }}>
+              <tr className="text-xs uppercase tracking-[0.12em]" style={{ color: C.faint }}>
                 <th className="pb-2 pr-4 font-normal">Session</th>
                 <th className="pb-2 pr-4 font-normal">Phase</th>
                 <th className="pb-2 pr-4 font-normal">Status</th>
                 <th className="pb-2 pr-4 font-normal">Strategy</th>
-                <th className="pb-2 font-normal">Finished</th>
+                <th className="pb-2 font-normal">Recorded</th>
               </tr>
             </thead>
             <tbody>
               {runs.map((run) => (
                 <tr key={run.run_id} className="border-t text-[12px]" style={{ borderColor: C.line }}>
-                  <td className="mono py-2 pr-4" style={{ color: C.ink }}>
+                  <td className="py-2 pr-4" style={{ color: C.ink }}>
                     {run.run_id.replace(/^run-/, "")}
                   </td>
-                  <td className="mono py-2 pr-4" style={{ color: C.muted }}>
-                    {run.phase}
+                  <td className="py-2 pr-4" style={{ color: C.muted }}>
+                    {run.phase || "Unknown"}
                   </td>
-                  <td className="mono py-2 pr-4" style={{ color: STATUS_COLOR[run.status] ?? C.ink }}>
+                  <td className="py-2 pr-4" style={{ color: STATUS_COLOR[run.status] ?? C.ink }}>
                     {run.status}
                   </td>
-                  <td className="mono py-2 pr-4" style={{ color: C.muted }}>
+                  <td className="py-2 pr-4" style={{ color: C.muted }}>
                     {run.strategy_version}
                   </td>
-                  <td className="mono py-2" style={{ color: C.faint }}>
-                    {run.recorded_at ? run.recorded_at.replace("T", " ").slice(0, 19) : "—"}
+                  <td className="py-2" style={{ color: C.faint }}>
+                    {run.recorded_at ? run.recorded_at.replace("T", " ").slice(0, 19) : "Unknown"}
                   </td>
                 </tr>
               ))}
@@ -188,7 +247,7 @@ export default function AgentOpsPanel() {
       {breaks.length > 0 && (
         <ul className="mt-4 space-y-1">
           {breaks.map((b) => (
-            <li key={b} className="mono text-[11px]" style={{ color: C.danger }}>
+            <li key={b} className="text-xs break-words" style={{ color: C.danger }}>
               • {b}
             </li>
           ))}

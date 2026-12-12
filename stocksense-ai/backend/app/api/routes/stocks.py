@@ -1,4 +1,5 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
+from app.core.config import get_settings
 from app.core.stocks import STOCK_UNIVERSE, get_all_tickers
 from app.core.redis_client import cache_get, cache_set
 from app.data.moomoo_fetcher import fetch_realtime_quote, fetch_tick_data, fetch_order_book
@@ -142,6 +143,9 @@ async def get_watchlist():
 
 @router.post("/watchlist/{ticker}")
 async def add_to_watchlist(ticker: str):
+    if get_settings().read_only_mode:
+        raise HTTPException(status_code=403, detail={
+            "code": "READ_ONLY_MODE", "message": "Watchlist updates are disabled on the public read-only stack"})
     t = ticker.upper()
     if t not in _watchlist:
         _watchlist.append(t)
@@ -150,6 +154,9 @@ async def add_to_watchlist(ticker: str):
 
 @router.delete("/watchlist/{ticker}")
 async def remove_from_watchlist(ticker: str):
+    if get_settings().read_only_mode:
+        raise HTTPException(status_code=403, detail={
+            "code": "READ_ONLY_MODE", "message": "Watchlist updates are disabled on the public read-only stack"})
     t = ticker.upper()
     if t in _watchlist:
         _watchlist.remove(t)

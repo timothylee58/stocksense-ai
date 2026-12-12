@@ -260,6 +260,40 @@ def test_redis_caching_remains_available(load_module, monkeypatch):
     assert client.ttls == {"prediction:NVDA": 300}
 
 
+@pytest.mark.parametrize("method,ticker,expected", [
+    ("POST", "msft", ["AAPL", "MSFT"]),
+    ("DELETE", "aapl", []),
+])
+def test_watchlist_mutations_respect_read_only_mode(
+    method, ticker, expected, settings, load_module, monkeypatch,
+):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    stocks = load_module("app.api.routes.stocks")
+    monkeypatch.setattr(stocks, "_watchlist", ["AAPL"])
+    app = FastAPI()
+    app.include_router(stocks.router, prefix="/api")
+
+    async def request():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.request(method, f"/api/watchlist/{ticker}")
+            snapshot = await client.get("/api/watchlist")
+            return response, snapshot
+
+    response, snapshot = asyncio.run(request())
+    assert snapshot.status_code == 200
+    if settings.read_only_mode:
+        assert response.status_code == 403
+        assert response.json()["detail"]["code"] == "READ_ONLY_MODE"
+        assert stocks._watchlist == ["AAPL"]
+        assert snapshot.json() == {"watchlist": ["AAPL"]}
+    else:
+        assert response.status_code == 200
+        assert response.json() == {"watchlist": expected}
+        assert snapshot.json() == {"watchlist": expected}
+
+
 class SchedulerFake:
     def __init__(self):
         self.jobs = []

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import threading
 import uuid
 from datetime import date, datetime, timedelta
 from datetime import timezone
@@ -32,8 +31,8 @@ from app.agents.artifacts import (
     RunRecord,
     Universe,
 )
-from app.agents.bindings import AgentBindings, LocalBindings, PolicyViolation
-from app.agents.journal import Journal, artifact_sha256
+from app.agents.bindings import AgentBindings, LocalBindings, PolicyViolation, RuntimePaperBroker
+from app.agents.journal import Journal, JournalUnavailable, artifact_sha256
 from app.agents.signals import (
     ensemble,
     intent_hash,
@@ -51,8 +50,8 @@ from app.schemas.risk import (
     RiskDecision,
     RiskLimits,
 )
-from app.services import decision_ledger
-from app.services.risk_gate import evaluate_order, get_kill_switch
+from app.services.paper_execution import PaperExecutionError, load_run_results, submit_paper
+from app.services.risk_gate import RiskStateUnavailable, evaluate_order, get_kill_switch
 
 logger = logging.getLogger(__name__)
 
@@ -66,14 +65,11 @@ _CLAMPABLE = {
     "INSUFFICIENT_CASH",
 }
 
-_memory_claims: set[str] = set()
-_claim_lock = threading.Lock()
-
-
 class RunHalt(RuntimeError):
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, result: dict | None = None):
         super().__init__(reason)
         self.reason = reason
+        self.result = result
 
 
 def latest_session_date(now: datetime | None = None) -> date:
@@ -83,19 +79,6 @@ def latest_session_date(now: datetime | None = None) -> date:
     return d
 
 
-async def _claim_idempotency(key: str) -> bool:
-    try:
-        from app.core.redis_client import get_redis
-
-        return bool(await get_redis().set(f"order:idem:{key}", "1", nx=True, ex=86_400))
-    except Exception:
-        with _claim_lock:
-            if key in _memory_claims:
-                return False
-            _memory_claims.add(key)
-            return True
-
-
 def _direction(value) -> Direction:
     if isinstance(value, Direction):
         return value
@@ -103,6 +86,19 @@ def _direction(value) -> Direction:
         return Direction(str(value).upper())
     except ValueError:
         return Direction.NEUTRAL
+
+
+def _execution_record(decision_id: str, raw: dict) -> ExecutionRecord:
+    execution = OrderExecution.model_validate(raw)
+    fills = []
+    if execution.filled_quantity and execution.filled_price and execution.filled_at:
+        fills = [Fill(qty=execution.filled_quantity, price=execution.filled_price, ts=execution.filled_at)]
+    status = execution.status if execution.status in {
+        "filled", "submitted", "failed", "unknown", "cancelled", "partially_filled"
+    } else "unknown"
+    return ExecutionRecord(intent_id=decision_id, order_id=execution.order_id, status=status,
+                           fills=fills, filled_quantity=execution.filled_quantity,
+                           filled_price=execution.filled_price)
 
 
 class AgentRuntime:
@@ -130,7 +126,7 @@ class AgentRuntime:
             raise ValueError(f"unknown phase {phase!r}")
         session_date = session_date or latest_session_date()
 
-        existing = self._existing_run(session_date, phase)
+        existing = await asyncio.to_thread(self._existing_run, session_date, phase)
         if existing is not None:
             return existing
 
@@ -178,10 +174,14 @@ class AgentRuntime:
             try:
                 result = await self._evaluate_symbol(run_id, session_date, phase, symbol)
             except RunHalt as exc:
-                return self._halt(
-                    run_id, session_date, phase, exc.reason,
-                    [NameStatus(symbol=s, status="aborted") for s in universe.symbols],
-                )
+                if exc.result:
+                    statuses.append(NameStatus(symbol=symbol, status=exc.result["status"]))
+                    decision_ids.extend(exc.result["decision_ids"])
+                    executions.extend(exc.result["executions"])
+                    evaluations += 1
+                remaining = [NameStatus(symbol=s, status="aborted") for s in universe.symbols[len(statuses):]]
+                return self._halt(run_id, session_date, phase, exc.reason,
+                                  statuses + remaining, decision_ids, executions, evaluations)
             except PolicyViolation:
                 raise
             except Exception as exc:
@@ -193,6 +193,7 @@ class AgentRuntime:
                 statuses.append(NameStatus(symbol=symbol, status="denied"))
                 continue
             statuses.append(NameStatus(symbol=symbol, status=result["status"]))
+            self._append(run_id, "name_completed", statuses[-1].model_dump(mode="json"))
             decision_ids.extend(result["decision_ids"])
             executions.extend(result["executions"])
             evaluations += 1
@@ -320,7 +321,9 @@ class AgentRuntime:
                 })
                 return {"status": "no_trade", "decision_ids": [], "executions": []}
 
-        decision_id = str(uuid.uuid4())
+        # Stable across concurrent runtimes and process restarts for this session/name.
+        decision_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
+            f"stocksense:{session_date}:{phase}:{self.strategy_version}:{symbol}"))
         intent = OrderIntent(
             ticker=symbol,
             side=side,
@@ -334,11 +337,14 @@ class AgentRuntime:
             idempotency_key=decision_id,
             model_version=self.strategy_version,
         )
-        kill = await get_kill_switch()
-        decision = evaluate_order(decision_id, intent, portfolio, limits, kill)
+        try:
+            kill = await get_kill_switch()
+            decision = evaluate_order(decision_id, intent, portfolio, limits, kill)
+        except RiskStateUnavailable:
+            decision = None  # The coordinator records the definitive fail-closed verdict.
 
         clamped = None
-        if not decision.approved and side == OrderSide.BUY and set(decision.reason_codes) <= _CLAMPABLE:
+        if decision and not decision.approved and side == OrderSide.BUY and set(decision.reason_codes) <= _CLAMPABLE:
             clamped = self._clamped_quantity(intent, portfolio, limits)
             if clamped and clamped < quantity:
                 intent = intent.model_copy(update={"quantity": float(clamped)})
@@ -346,41 +352,7 @@ class AgentRuntime:
             else:
                 clamped = None
 
-        verdict = RiskVerdict(
-            approved=decision.approved,
-            clamped_qty=clamped,
-            reasons=[] if decision.approved else list(decision.reason_codes),
-            limits_hit=[c.name for c in decision.checks if not c.passed],
-            intent_hash=intent_hash(intent),
-        )
-        store = await asyncio.to_thread(decision_ledger.record_decision, decision, "agent-runtime")
-        if store == "unavailable":
-            raise RunHalt("decision ledger unavailable (fail-closed)")
-        self._append(run_id, "risk_verdict", {
-            "decision_id": decision_id,
-            "storage": store,
-            "dry_run": intent.dry_run,
-            "intent": intent.model_dump(mode="json"),
-            "decision": decision.model_dump(mode="json"),
-            "verdict": verdict.model_dump(mode="json"),
-        }, verdict=verdict, order_intent=intent)
-
-        if not verdict.approved:
-            return {"status": "rejected", "decision_ids": [decision_id], "executions": []}
-
-        if phase == SHADOW:
-            self._append(run_id, "execution_skipped", {
-                "decision_id": decision_id,
-                "reason": "shadow phase — no order tool called",
-            })
-            return {"status": "approved", "decision_ids": [decision_id], "executions": []}
-
-        execution = await self._execute(run_id, decision_id, intent, verdict, decision)
-        return {
-            "status": "filled" if execution["status"] == "filled" else "submitted",
-            "decision_ids": [decision_id],
-            "executions": [execution],
-        }
+        return await self._submit_intent(run_id, decision_id, intent, clamped)
 
     def _clamped_quantity(
         self, intent: OrderIntent, portfolio: PortfolioSnapshot, limits: RiskLimits
@@ -409,52 +381,49 @@ class AgentRuntime:
             self._append(run_id, "execution", record.model_dump(mode="json"), execution=record)
             return record.model_dump(mode="json")
 
-        if not await _claim_idempotency(intent.idempotency_key):
-            execution = OrderExecution(
-                status="duplicate_blocked",
-                message=f"idempotency key {intent.idempotency_key} already used",
-                dry_run=False,
-            )
-            await asyncio.to_thread(decision_ledger.record_execution, decision, execution, "agent-runtime")
-            record = ExecutionRecord(intent_id=decision_id, status="duplicate")
-            self._append(run_id, "execution", record.model_dump(mode="json"), execution=record)
-            return record.model_dump(mode="json")
+        result = await self._submit_intent(run_id, decision_id, intent)
+        return (result["executions"][0] if result["executions"] else
+                ExecutionRecord(intent_id=decision_id, status="risk_reject").model_dump(mode="json"))
 
+    async def _submit_intent(self, run_id, decision_id, intent, clamped=None):
         try:
-            execution = await self.bindings.place_order("executor", intent, decision_id)
-        except PolicyViolation:
-            raise
-        except Exception as exc:
-            logger.error("paper execution failed for %s: %s", intent.ticker, exc)
-            execution = OrderExecution(status="failed", message=str(exc), dry_run=False)
-
-        storage = await asyncio.to_thread(
-            decision_ledger.record_execution, decision, execution, "agent-runtime"
+            payload = await submit_paper(intent, broker=RuntimePaperBroker(self.bindings, decision_id),
+                                         actor="agent-runtime", decision_id=decision_id, run_id=run_id)
+        except PaperExecutionError as exc:
+            raise RunHalt(str(exc)) from exc
+        decision = RiskDecision.model_validate(payload["decision"])
+        # Record the actual finalized coordinator decision, never the sizing verdict.
+        intent = decision.order
+        decision_id = decision.decision_id
+        verdict = RiskVerdict(
+            approved=decision.approved, clamped_qty=clamped,
+            reasons=decision.reason_codes, limits_hit=[c.name for c in decision.checks if not c.passed],
+            intent_hash=intent_hash(intent),
         )
-        if storage == "unavailable":
-            raise RunHalt("decision ledger unavailable after execution (fail-closed)")
-
-        status = {
-            "filled": "filled",
-            "submitted": "submitted",
-            "duplicate_blocked": "duplicate",
-            "failed": "failed",
-            "timeout": "timeout",
-        }.get(execution.status, "failed")
-        fills = []
-        if status == "filled":
-            fills = [Fill(qty=intent.quantity, price=intent.price, ts=execution.executed_at)]
-        record = ExecutionRecord(
-            intent_id=decision_id,
-            order_id=execution.order_id,
-            status=status,
-            fills=fills,
-        )
-        self._append(run_id, "execution", {
-            **record.model_dump(mode="json"),
-            "broker_message": execution.message,
-        }, execution=record)
-        return record.model_dump(mode="json")
+        result = {"status": "approved" if decision.approved else "rejected",
+                  "decision_ids": [decision_id], "executions": []}
+        raw = payload.get("execution")
+        record = _execution_record(decision_id, raw) if raw and not intent.dry_run else None
+        if record:
+            result["executions"] = [record.model_dump(mode="json")]
+            result["status"] = record.status
+        try:
+            self._append(run_id, "risk_verdict", {
+                "decision_id": decision_id, "storage": payload["ledger"], "dry_run": intent.dry_run,
+                "intent": intent.model_dump(mode="json"), "decision": decision.model_dump(mode="json"),
+                "verdict": verdict.model_dump(mode="json"),
+            }, verdict=verdict, order_intent=intent)
+            if record:
+                self._append(run_id, "execution", record.model_dump(mode="json"), execution=record)
+            elif decision.approved and intent.dry_run:
+                self._append(run_id, "execution_skipped", {"decision_id": decision_id, "reason": "shadow: no order sent"})
+        except (OSError, JournalUnavailable) as exc:
+            raise RunHalt("journal unavailable after durable decision", result) from exc
+        if payload.get("audit_repair_needed"):
+            raise RunHalt("decision ledger/storage repair required (fail-closed)", result)
+        if result["status"] == "unknown":
+            raise RunHalt("broker outcome unknown; terminal evidence required", result)
+        return result
 
     # ── run end ──────────────────────────────────────────────────────────────
     def _finish(
@@ -514,7 +483,13 @@ class AgentRuntime:
         phase: str,
         reason: str,
         pending: list[NameStatus],
+        decision_ids: list[str] | None = None,
+        executions: list[dict] | None = None,
+        evaluations: int = 0,
     ) -> dict:
+        decision_ids = decision_ids or []
+        executions = executions or []
+        chain_ok, chain_breaks = self.journal.verify(run_id=run_id)
         record = RunRecord(
             run_id=run_id,
             session_date=session_date,
@@ -524,20 +499,21 @@ class AgentRuntime:
             halt_reason=reason,
         )
         audit = AuditReport(
-            run_id=run_id, decisions=0, executions=0, breaks=[reason], hash_chain_ok=True
+            run_id=run_id, decisions=len(decision_ids), executions=len(executions),
+            breaks=[reason, *chain_breaks], hash_chain_ok=chain_ok
         )
         self._append(run_id, "audit", audit.model_dump(mode="json"), audit_report=audit)
         self._append(run_id, "run_finished", {
             "status": "aborted",
             "phase": phase,
             "run_record": record.model_dump(mode="json"),
-            "evaluations": 0,
+            "evaluations": evaluations,
         }, run_record=record)
         return {
             "run": record.model_dump(mode="json"),
             "audit": audit.model_dump(mode="json"),
-            "decisions": 0,
-            "executions": [],
+            "decisions": len(decision_ids),
+            "executions": executions,
             "reused": False,
         }
 
@@ -549,25 +525,61 @@ class AgentRuntime:
         events = self.journal.read(run_id=run_id)
         final = None
         audit = None
+        executions = []
+        decisions = set()
+        completed = {}
         for event in events:
+            payload = event.get("payload", {})
+            if event.get("event_type") == "execution":
+                executions.append(payload)
+            elif event.get("event_type") == "risk_verdict":
+                decisions.add(payload["decision_id"])
+            elif event.get("event_type") == "name_completed":
+                completed[payload["symbol"]] = payload["status"]
             if event.get("event_type") == "run_finished":
                 final = event.get("payload", {}).get("run_record")
             elif event.get("event_type") == "audit":
                 audit = event.get("payload")
+        execution_by_intent = {e["intent_id"]: e for e in executions}
+        replay_breaks = []
+        try:
+            durable = load_run_results(run_id)
+        except Exception:
+            durable = []
+            replay_breaks.append("durable execution storage unavailable")
+        for payload in durable:
+            decision = RiskDecision.model_validate(payload["decision"])
+            decisions.add(decision.decision_id)
+            if payload.get("execution") and not decision.order.dry_run:
+                record = _execution_record(decision.decision_id, payload["execution"])
+                if record.intent_id not in execution_by_intent:
+                    replay_breaks.append("execution publication requires journal repair")
+                execution_by_intent[record.intent_id] = record.model_dump(mode="json")
+                completed[decision.order.ticker] = record.status
+        executions = list(execution_by_intent.values())
+        if final is not None:
+            final["per_name_status"] = [
+                {**name, "status": completed.get(name["symbol"], name["status"])}
+                for name in final.get("per_name_status", [])
+            ]
         if final is None:
             final = {
                 "run_id": run_id,
                 "session_date": session_date.isoformat(),
                 "strategy_version": self.strategy_version,
                 "status": "running",
-                "per_name_status": [],
+                "per_name_status": [{"symbol": s, "status": completed.get(s, "pending")} for s in self.symbols],
                 "halt_reason": None,
             }
+        chain_ok, chain_breaks = self.journal.verify(run_id=run_id)
+        audit = {**(audit or {}), "run_id": run_id, "decisions": len(decisions),
+                 "executions": len(executions), "hash_chain_ok": chain_ok,
+                 "breaks": list(dict.fromkeys([*(audit or {}).get("breaks", []), *chain_breaks, *replay_breaks]))}
         return {
             "run": final,
             "audit": audit,
-            "decisions": (audit or {}).get("decisions", 0),
-            "executions": [],
+            "decisions": len(decisions),
+            "executions": executions,
             "reused": True,
         }
 

@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=dependencies /opt/venv /opt/venv
 COPY app/ /app/app/
 COPY ml/ /app/ml/
-COPY scripts/validate_models.py /app/scripts/validate_models.py
+COPY scripts/validate_models.py scripts/prepare_app_runner_release.py scripts/migrate_portfolio_nullable.sql /app/scripts/
 ENV MODELS_DIR=/app/models \
     DEMO_MODE=false \
     MOOMOO_TRADE_ENABLED=false \

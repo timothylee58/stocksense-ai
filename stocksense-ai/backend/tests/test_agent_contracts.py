@@ -224,9 +224,9 @@ def test_risk_verdict_consistency():
         RiskVerdict(approved=True, intent_hash="")
 
 
-def test_execution_filled_requires_fills():
-    with pytest.raises(ValidationError):
-        ExecutionRecord(intent_id="intent-1", order_id="ord-1", status="filled", fills=[])
+def test_execution_preserves_broker_status_without_inventing_fills():
+    observed = ExecutionRecord(intent_id="intent-1", order_id="ord-1", status="filled")
+    assert observed.fills == [] and observed.filled_quantity is None
     filled = ExecutionRecord(
         intent_id="intent-1",
         order_id="ord-1",

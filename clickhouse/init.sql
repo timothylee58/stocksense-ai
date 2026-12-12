@@ -74,7 +74,12 @@ CREATE TABLE IF NOT EXISTS stocksense.backtest_results (
     max_drawdown        Float64,
     win_rate            Float64,
     n_trades            UInt32,
-    annualised_return   Float64
+    annualised_return   Float64,
+    -- Which model bytes produced the row, and what they were fitted on. Without
+    -- these three a synthetic-demo metric is indistinguishable from a real one.
+    model_sha256        String DEFAULT '',
+    model_source        LowCardinality(String) DEFAULT 'unknown',
+    model_n_features    UInt32 DEFAULT 0
 ) ENGINE = ReplacingMergeTree(run_at)
 ORDER BY (ticker, run_at);
 
@@ -116,7 +121,7 @@ CREATE TABLE IF NOT EXISTS stocksense.portfolio_snapshots (
     equity            Float64,
     cash              Float64,
     market_value      Float64,
-    day_pnl           Float64,
+    day_pnl           Nullable(Float64),
     gross_exposure_pct Float64,
     position_count    UInt16,
     kill_switch_active UInt8,

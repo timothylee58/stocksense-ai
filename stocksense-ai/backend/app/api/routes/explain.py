@@ -13,6 +13,7 @@ from asyncio import get_event_loop
 from fastapi import APIRouter, HTTPException
 
 from app.core.config import get_settings
+from app.core.model_coverage import ModelCoverageError, require_model_bundle
 from app.core.redis_client import cache_get, cache_set
 
 logger = logging.getLogger(__name__)
@@ -52,7 +53,11 @@ async def _run_shap(ticker: str) -> dict:
 @router.get("/explain/{ticker}")
 async def explain_prediction(ticker: str):
     """SHAP feature contributions for the latest XGBoost prediction."""
-    cache_key = f"explain:{ticker.upper()}"
+    try:
+        ticker = require_model_bundle(settings.models_dir, "direction", ticker)
+    except ModelCoverageError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail) from e
+    cache_key = f"explain:{ticker}"
     cached = await cache_get(cache_key)
     if cached:
         return cached

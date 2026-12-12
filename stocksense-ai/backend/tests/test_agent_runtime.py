@@ -25,7 +25,8 @@ from app.schemas.risk import (
     PortfolioSnapshot,
     RiskLimits,
 )
-from app.services import decision_ledger
+from app.services import decision_ledger, paper_execution, risk_gate
+from app.data.moomoo_trade_client import order_remark
 from app.services.risk_gate import evaluate_order
 
 NOW = datetime.now(timezone.utc)
@@ -129,6 +130,12 @@ class FakeBindings(AgentBindings):
         self.calls.append(("open_orders", agent_id))
         return list(self.orders)
 
+    async def safety_account(self):
+        return {"verified": True, "trd_env": "SIMULATE", "account_id": "DEMO-PAPER"}
+
+    async def current_orders(self):
+        return list(self.orders)
+
     async def place_order(self, agent_id: str, intent: OrderIntent, decision_id: str) -> OrderExecution:
         self.calls.append(("place_order", agent_id, decision_id))
         self.placed.append(intent)
@@ -145,10 +152,12 @@ class FakeBindings(AgentBindings):
         self.orders.append({
             "order_id": order_id,
             "ticker": intent.ticker,
-            "remark": f"stocksense:{intent.idempotency_key}",
-            "status": "filled",
+            "remark": order_remark(intent.idempotency_key),
+            "status": "filled", "filled_quantity": intent.quantity,
+            "filled_price": intent.price, "filled_at": NOW.isoformat(),
         })
-        return OrderExecution(status="filled", order_id=order_id, message="filled", dry_run=False)
+        return OrderExecution(status="filled", order_id=order_id, message="filled", dry_run=False,
+                              filled_quantity=intent.quantity, filled_price=intent.price, filled_at=NOW)
 
 
 @pytest.fixture
@@ -164,6 +173,8 @@ def ledger(monkeypatch, tmp_path):
         return KillSwitchState()
 
     monkeypatch.setattr(runtime_module, "get_kill_switch", no_kill)
+    monkeypatch.setattr(risk_gate, "get_kill_switch", no_kill)
+    monkeypatch.setattr(paper_execution, "get_settings", decision_ledger.get_settings)
     return tmp_path / "ledger.jsonl"
 
 
@@ -273,7 +284,7 @@ async def test_paper_phase_executes_one_limit_order(ledger, tmp_path):
     decision_ids = {e["payload"]["decision_id"] for e in runtime.journal.read(
         run_id=summary["run"]["run_id"]) if e["event_type"] == "risk_verdict"}
     assert {i.idempotency_key for i in bindings.placed} == decision_ids
-    assert {o["remark"] for o in bindings.orders} == {f"stocksense:{d}" for d in decision_ids}
+    assert {o["remark"] for o in bindings.orders} == {order_remark(d) for d in decision_ids}
 
     rows = [json.loads(line) for line in ledger.read_text().splitlines()]
     assert {r["event_type"] for r in rows} == {"decision", "execution"}
@@ -295,7 +306,7 @@ async def test_duplicate_execution_is_blocked(ledger, tmp_path):
     second = await runtime._execute("run-x", "dec-fixed", intent, verdict, decision)
 
     assert first["status"] == "filled"
-    assert second["status"] == "duplicate"
+    assert second == first
     assert len(bindings.placed) == 1
 
 
@@ -316,6 +327,7 @@ async def test_kill_switch_blocks_new_buys(ledger, tmp_path, monkeypatch):
         return KillSwitchState(enabled=True, reason="ops halt")
 
     monkeypatch.setattr(runtime_module, "get_kill_switch", active_kill)
+    monkeypatch.setattr(risk_gate, "get_kill_switch", active_kill)
     bindings = FakeBindings()
     runtime = _runtime(bindings, tmp_path, phase="paper")
     summary = await runtime.run_session(session_date=SESSION)
@@ -399,6 +411,77 @@ def test_naive_broker_timestamp_is_read_as_local_time():
         ).astimezone(timezone.utc)
         assert parsed == expected
     assert _parse_ts("2026-11-19T13:34:57+08:00") == datetime(2026, 11, 19, 5, 34, 57, tzinfo=timezone.utc)
+
+
+@run_async
+async def test_post_send_ledger_failure_retains_prior_current_and_replay(ledger, tmp_path, monkeypatch):
+    original = decision_ledger.record_execution
+    def fail_second(decision, execution, actor):
+        return "unavailable" if decision.order.ticker == "NVDA" else original(decision, execution, actor)
+    monkeypatch.setattr(decision_ledger, "record_execution", fail_second)
+    bindings = FakeBindings()
+    runtime = AgentRuntime(phase="paper", bindings=bindings,
+                           journal=Journal(tmp_path / "journal.jsonl"), symbols=["AAPL", "NVDA", "MSFT"])
+    result = await runtime.run_session(SESSION)
+    assert result["decisions"] == 2
+    assert [e["order_id"] for e in result["executions"]] == ["BROKER-1", "BROKER-2"]
+    assert [n["status"] for n in result["run"]["per_name_status"]] == ["filled", "filled", "aborted"]
+    replay = await runtime.run_session(SESSION)
+    assert replay["executions"] == result["executions"]
+    assert replay["audit"]["hash_chain_ok"] is True
+    assert len(bindings.placed) == 2
+
+
+@run_async
+async def test_runtime_rechecks_fresh_portfolio_before_send(ledger, tmp_path):
+    class Changing(FakeBindings):
+        async def portfolio(self, agent_id):
+            result = await super().portfolio(agent_id)
+            if sum(c[0] == "portfolio" for c in self.calls) > 1:
+                result.cash = 0
+            return result
+    bindings = Changing()
+    runtime = _runtime(bindings, tmp_path, phase="paper")
+    summary = await runtime.run_session(SESSION)
+    assert not bindings.placed
+    events = runtime.journal.read(run_id=summary["run"]["run_id"])
+    verdicts = [e["payload"] for e in events if e["event_type"] == "risk_verdict"]
+    assert verdicts and "INSUFFICIENT_CASH" in verdicts[0]["decision"]["reason_codes"]
+    assert verdicts[0]["verdict"]["approved"] is False
+
+
+@run_async
+async def test_unknown_runtime_has_no_invented_fills_and_replays(ledger, tmp_path):
+    class Timeout(FakeBindings):
+        async def place_order(self, *args):
+            raise TimeoutError("unknown acceptance")
+    bindings = Timeout()
+    runtime = _runtime(bindings, tmp_path, phase="paper")
+    summary = await runtime.run_session(SESSION)
+    assert summary["executions"][0]["status"] == "unknown"
+    assert summary["executions"][0]["fills"] == []
+    replay = await runtime.run_session(SESSION)
+    assert replay["executions"] == summary["executions"]
+
+
+@run_async
+async def test_replay_restores_durable_outcome_when_journal_append_failed(ledger, tmp_path, monkeypatch):
+    bindings = FakeBindings()
+    runtime = AgentRuntime(phase="paper", bindings=bindings,
+                           journal=Journal(tmp_path / "journal.jsonl"), symbols=["AAPL"])
+    original = runtime._append
+    def fail_execution(run_id, event_type, payload, **artifacts):
+        if event_type == "execution":
+            raise OSError("journal volume unavailable")
+        return original(run_id, event_type, payload, **artifacts)
+    monkeypatch.setattr(runtime, "_append", fail_execution)
+    await runtime.run_session(SESSION)
+    restarted = AgentRuntime(phase="paper", bindings=bindings,
+                             journal=runtime.journal, symbols=["AAPL"])
+    replay = await restarted.run_session(SESSION)
+    assert replay["executions"][0]["order_id"] == "BROKER-1"
+    assert replay["run"]["per_name_status"][0]["status"] == "filled"
+    assert len(bindings.placed) == 1
 
 
 def test_max_open_positions_blocks_a_sixth_name():

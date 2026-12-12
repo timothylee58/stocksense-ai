@@ -11,6 +11,7 @@ The SDK is imported lazily so the API still boots without OpenD installed.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 from typing import Any
@@ -238,13 +239,23 @@ def get_paper_portfolio() -> PortfolioSnapshot:
         account_id=account["account_id"],
         equity=equity,
         cash=account["cash"],
-        day_pnl=0.0,
-        peak_equity=equity,
+        # accinfo_query has no verified daily baseline or historical high-water mark.
+        day_pnl=None,
+        peak_equity=None,
         positions=positions,
     )
 
 
+def order_remark(key: str) -> str:
+    """192-bit key digest fits the broker's 64-byte remark without prefix collisions."""
+    return "stocksense:" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:48]
+
+
 def place_paper_order(intent: OrderIntent) -> OrderExecution:
+    if intent.dry_run:
+        return OrderExecution(status="dry_run", message="no order sent")
+    if not intent.idempotency_key.strip():
+        raise PaperTradeError("IDEMPOTENCY_KEY_REQUIRED", "stable key required")
     s = get_settings()
     sdk = _sdk()
     acc_id = _acc_id()
@@ -252,8 +263,6 @@ def place_paper_order(intent: OrderIntent) -> OrderExecution:
 
     side = sdk.TrdSide.BUY if intent.side == OrderSide.BUY else sdk.TrdSide.SELL
     order_type = sdk.OrderType.MARKET if intent.order_type == OrderType.MARKET else sdk.OrderType.NORMAL
-    # remark doubles as the ledger↔broker reconciliation tag; keep it short.
-    tag = (intent.idempotency_key or intent.strategy_id or "manual").strip()
     data = _call(
         _get_ctx().place_order,
         price=float(intent.price),
@@ -263,43 +272,33 @@ def place_paper_order(intent: OrderIntent) -> OrderExecution:
         order_type=order_type,
         trd_env=sdk.TrdEnv.SIMULATE,
         acc_id=acc_id,
-        remark=f"stocksense:{tag}"[:64],
+        remark=order_remark(intent.idempotency_key),
     )
-    row = data.iloc[0] if hasattr(data, "iloc") else data[0]
-    order_id = str(_first(row, ("order_id", "orderid"), ""))
+    row = _order_rows(data)[0]
+    order_id = row["order_id"]
+    status = row["status"].upper().split(".")[-1]
     logger.info("Paper order submitted %s %s qty=%s id=%s", intent.side.value, intent.ticker, intent.quantity, order_id)
     return OrderExecution(
-        status="submitted",
+        status={"": "submitted", "SUBMITTED": "submitted", "SUBMITTING": "submitted",
+                "WAITING_SUBMIT": "submitted", "FILLED_ALL": "filled", "FILLED_PART": "partially_filled",
+                "FAILED": "failed", "DISABLED": "failed", "DELETED": "cancelled",
+                "CANCELLED_ALL": "cancelled", "CANCELLED_PART": "cancelled"}.get(status, "unknown"),
         order_id=order_id,
-        message=f"paper order accepted by {s.moomoo_trd_env}",
+        message=f"paper broker {s.moomoo_trd_env}: {status or 'accepted'}",
         dry_run=False,
+        filled_quantity=row["filled_quantity"],
+        filled_price=row["filled_price"],
     )
 
 
-def list_paper_orders(limit: int = 200) -> list[dict]:
-    """Read-only SIMULATE order list for ledger↔broker reconciliation."""
-    sdk = _sdk()
-    acc_id = _acc_id()
-    verify_paper_guard()
-
-    query = getattr(_get_ctx(), "history_order_list_query", None)
-    try:
-        if query is None:
-            raise BrokerUnavailable("BROKER_CALL_FAILED", "history_order_list_query unavailable")
-        # Signatures differ between SDK versions; this one takes neither
-        # status_filter nor refresh_cache on history_order_list_query.
-        data = _call(query, trd_env=sdk.TrdEnv.SIMULATE, acc_id=acc_id)
-    except Exception as exc:
-        logger.warning("history_order_list_query failed: %s", exc)
-        data = _call(
-            _get_ctx().order_list_query,
-            trd_env=sdk.TrdEnv.SIMULATE,
-            acc_id=acc_id,
-            refresh_cache=True,
-        )
-
-    rows = data.to_dict("records") if hasattr(data, "to_dict") else list(data or [])
-    orders: list[dict] = []
+def _order_rows(data) -> list[dict]:
+    if hasattr(data, "to_dict"):
+        rows = data.to_dict("records")
+    else:
+        rows = data
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise BrokerUnavailable("CURRENT_ORDERS_UNAVAILABLE", "malformed order response")
+    orders = []
     for row in rows:
         orders.append({
             "order_id": str(_first(row, ("order_id", "orderid"), "")),
@@ -310,5 +309,34 @@ def list_paper_orders(limit: int = 200) -> list[dict]:
             "status": str(_first(row, ("order_status", "status"), "")),
             "remark": str(_first(row, ("remark", "text"), "")),
             "ts": str(_first(row, ("update_time", "create_time"), "")),
+            "filled_quantity": _first(row, ("dealt_qty", "filled_quantity")),
+            "filled_price": _first(row, ("dealt_avg_price", "filled_price")) or None,
         })
-    return orders[-max(1, int(limit)):]
+    return orders
+
+
+def list_current_paper_orders() -> list[dict]:
+    """Untruncated fresh current orders, including external and unknown statuses."""
+    verify_paper_guard()
+    return _order_rows(_call(
+        _get_ctx().order_list_query, trd_env=_sdk().TrdEnv.SIMULATE,
+        acc_id=_acc_id(), refresh_cache=True,
+    ))
+
+
+def list_paper_orders(limit: int = 200) -> list[dict]:
+    """Reconciliation view: current orders dominate older history for the same id."""
+    current = list_current_paper_orders()
+    try:
+        history = _order_rows(_call(
+            _get_ctx().history_order_list_query,
+            trd_env=_sdk().TrdEnv.SIMULATE, acc_id=_acc_id(),
+        ))
+    except Exception as exc:
+        logger.warning("history_order_list_query failed: %s", exc)
+        history = []
+    current_ids = {o["order_id"] for o in current if o["order_id"]}
+    history = [o for o in history if o["order_id"] not in current_ids]
+    # Never truncate current orders to satisfy a presentation limit.
+    capacity = max(0, int(limit) - len(current))
+    return (history[-capacity:] if capacity else []) + current

@@ -85,7 +85,7 @@ export interface SentimentResponse {
   finbert_score: number;      // -1 to 1
   reddit_score: number | null;
   news_count: number;
-  top_headlines: HeadlineItem[];
+  top_headlines: HeadlineItem[] | null;
   scored_at: string | null;
   source: 'database' | 'computed';
 }

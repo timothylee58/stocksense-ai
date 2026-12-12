@@ -16,6 +16,7 @@ import torch.nn as nn
 from sklearn.preprocessing import MinMaxScaler
 
 from app.core.config import get_settings
+from app.core.model_coverage import ModelInputError, require_model_bundle
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -135,13 +136,11 @@ def predict_lstm(df: pd.DataFrame, ticker: str, n_days: int = 30) -> tuple[list[
     Returns (forecast_prices, confidence).
     forecast_prices: list of n_days future daily closing prices.
     confidence: 0-1 based on recent in-sample accuracy.
-    Falls back to momentum model if no trained weights exist.
+    Requires a complete trained forecast bundle and usable model inputs.
     """
+    ticker = require_model_bundle(settings.models_dir, "forecast", ticker)
     path = _model_path(ticker)
     scaler_path = _scaler_path(ticker)
-
-    if not path.exists() or not scaler_path.exists():
-        return _momentum_forecast(df, n_days)
 
     import joblib
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
@@ -155,15 +154,19 @@ def predict_lstm(df: pd.DataFrame, ticker: str, n_days: int = 30) -> tuple[list[
     scaler: MinMaxScaler = joblib.load(scaler_path)
 
     available = [c for c in cols if c in df.columns]
-    if len(available) < n_feat:
-        return _momentum_forecast(df, n_days)
-
-    data = df[available].ffill().bfill().values.astype(np.float32)
-    data_scaled = scaler.transform(data)
-
     seq_len = settings.seq_len
-    if len(data_scaled) < seq_len:
-        return _momentum_forecast(df, n_days)
+    if len(available) < n_feat or len(df) < seq_len:
+        raise ModelInputError("forecast", ticker)
+
+    try:
+        data = df[available].ffill().bfill().values.astype(np.float32)
+        if not np.isfinite(data).all():
+            raise ModelInputError("forecast", ticker)
+        data_scaled = scaler.transform(data)
+    except (TypeError, ValueError, OverflowError):
+        raise ModelInputError("forecast", ticker) from None
+    if not np.isfinite(data_scaled).all():
+        raise ModelInputError("forecast", ticker)
 
     # ── iterated forecasting ──
     window = data_scaled[-seq_len:].copy()   # (seq_len, n_features)
@@ -197,24 +200,3 @@ def predict_lstm(df: pd.DataFrame, ticker: str, n_days: int = 30) -> tuple[list[
         confidence = 0.70
 
     return prices, confidence
-
-
-def _momentum_forecast(df: pd.DataFrame, n_days: int) -> tuple[list[float], float]:
-    """Fallback: linear extrapolation on 30-day momentum + mean-reversion."""
-    close = df["Close"].squeeze().values.astype(float)
-    last = close[-1]
-
-    # 30-day trend slope (normalised)
-    window = close[-30:]
-    xs = np.arange(len(window))
-    slope, _ = np.polyfit(xs, window, 1)
-
-    prices = []
-    price = last
-    for i in range(1, n_days + 1):
-        # Decay slope over time (mean reversion)
-        decay = max(0.3, 1.0 - i * 0.02)
-        price = price + slope * decay + np.random.normal(0, last * 0.003)
-        prices.append(float(price))
-
-    return prices, 0.55

@@ -24,6 +24,8 @@ mlruns/
 mlflow.db
 stocksense.db
 **/data/decision_ledger.jsonl
+**/data/*.paper.lock
+**/data/*.paper.sqlite3*
 **/data/agent_journal.jsonl
 **/data/agent_journal.*.jsonl
 **/data/cache/
@@ -39,9 +41,9 @@ stocksense.db
 
 # Environment — NEVER commit
 .env
-.env.local
-.env.*.local
+.env.*
 !**/.env.example
+deploy/gh-secrets.env
 
 # OS
 .DS_Store

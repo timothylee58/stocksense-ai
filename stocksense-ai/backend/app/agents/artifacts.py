@@ -67,7 +67,8 @@ class NameStatus(BaseModel):
 
     symbol: str = Field(min_length=1)
     status: Literal[
-        "pending", "denied", "no_trade", "approved", "rejected", "submitted", "filled", "aborted"
+        "pending", "denied", "no_trade", "approved", "rejected", "submitted", "filled", "aborted",
+        "unknown", "failed", "cancelled", "partially_filled"
     ]
 
 
@@ -213,14 +214,12 @@ class ExecutionRecord(BaseModel):
 
     intent_id: str = Field(min_length=1)
     order_id: str = ""
-    status: Literal["submitted", "filled", "duplicate", "risk_reject", "failed", "timeout"]
+    status: Literal["submitted", "filled", "duplicate", "risk_reject", "failed", "timeout",
+                    "unknown", "cancelled", "partially_filled"]
+    # Broker status does not imply that fill details were provided.
     fills: list[Fill] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def _fill_consistency(self) -> "ExecutionRecord":
-        if self.status == "filled" and not self.fills:
-            raise ValueError("filled execution must include at least one fill")
-        return self
+    filled_quantity: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    filled_price: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 class AuditReport(BaseModel):

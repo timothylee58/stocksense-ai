@@ -97,6 +97,44 @@ def test_read_only_portfolio_preserves_history_baseline_without_writes(public_cl
     assert not (tmp_path / "ledger.jsonl").exists()
 
 
+def test_read_only_snapshot_keeps_unknown_day_pnl(public_client, tmp_path):
+    client, _, _ = public_client
+    path = tmp_path / "history.jsonl"
+    path.write_text(json.dumps({
+        "equity": 100000, "cash": 90000, "market_value": 10000,
+        "day_pnl": None, "position_count": 1, "kill_switch_active": False,
+        "captured_at": "2026-11-19T00:00:00+00:00",
+    }) + "\n")
+    original = path.read_bytes()
+    response = client.get("/api/portfolio/summary")
+    assert response.status_code == 200
+    assert response.json()["summary"]["day_pnl"] is None
+    assert response.json()["summary"]["day_pnl_pct"] is None
+    assert response.json()["summary"]["equity"] == 100000
+    assert path.read_bytes() == original
+
+
+def test_local_portfolio_keeps_unknown_day_pnl(public_client, monkeypatch):
+    client, settings, _ = public_client
+    settings.read_only_mode = False
+    monkeypatch.setattr(paper_broker, "account_status", lambda: {
+        "equity": 100000, "cash": 90000, "source": "moomoo", "trd_env": "SIMULATE",
+    })
+    monkeypatch.setattr(paper_broker, "get_portfolio", lambda: PortfolioSnapshot(
+        equity=100000, cash=90000, day_pnl=None, peak_equity=None,
+    ))
+
+    async def kill():
+        return KillSwitchState(enabled=False)
+
+    monkeypatch.setattr(portfolio, "get_kill_switch", kill)
+    response = client.get("/api/portfolio/summary")
+    assert response.status_code == 200
+    assert response.json()["summary"]["day_pnl"] is None
+    assert response.json()["summary"]["day_pnl_pct"] is None
+    assert response.json()["summary"]["equity"] == 100000
+
+
 def test_public_journal_exposes_metadata_not_raw_payloads(public_client):
     client, _, journal = public_client
     run = {

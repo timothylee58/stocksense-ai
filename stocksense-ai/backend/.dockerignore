@@ -10,6 +10,10 @@ __pycache__/
 **/.env
 **/.env.*
 data/cache/
+# Keep local paper state and archived sessions out of serving images.
+data/*.paper.lock
+data/*.paper.sqlite3*
+data/agent_journal.*.jsonl
 *.bak
 *.log
 .git/

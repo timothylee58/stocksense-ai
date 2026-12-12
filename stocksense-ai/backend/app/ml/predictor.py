@@ -18,6 +18,7 @@ from app.data.fetcher import fetch_stock_data
 from app.ml.models.lstm import predict_lstm
 from app.ml.models.xgb_model import predict_xgb
 from app.core.config import get_settings
+from app.core.model_coverage import ModelInputError, require_model_bundle
 from app.core.redis_client import cache_get, cache_set
 from app.core.stocks import get_stock_info
 
@@ -284,15 +285,22 @@ async def run_prediction(ticker: str) -> dict:
     Full prediction pipeline. Returns a JSON-serialisable dict.
     Cached in Redis for 5 minutes.
     """
-    cache_key = f"prediction:{ticker.upper()}"
+    ticker = require_model_bundle(settings.models_dir, "forecast", ticker)
+    cache_key = f"prediction:{ticker}"
     cached = await cache_get(cache_key)
     if cached:
         return cached
 
-    df = await fetch_stock_data(ticker.upper())
+    df = await fetch_stock_data(ticker)
+    if df.empty or "Close" not in df.columns:
+        raise ModelInputError("forecast", ticker)
+    try:
+        current_price = float(df["Close"].iloc[-1])
+    except (TypeError, ValueError, OverflowError):
+        raise ModelInputError("forecast", ticker) from None
+    if not np.isfinite(current_price) or current_price <= 0:
+        raise ModelInputError("forecast", ticker)
     info = get_stock_info(ticker)
-
-    current_price = float(df["Close"].squeeze().iloc[-1])
     last = df.iloc[-1]
 
     # ── ML ──
@@ -338,7 +346,7 @@ async def run_prediction(ticker: str) -> dict:
     chart_data = _build_chart_data(df)
 
     result = PredictionResult(
-        ticker=ticker.upper(),
+        ticker=ticker,
         name=info["name"],
         sector=info["sector"],
         current_price=round(current_price, 2),

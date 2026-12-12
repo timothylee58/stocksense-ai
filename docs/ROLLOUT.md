@@ -96,6 +96,38 @@ every agent.
   Reconciliation after the fill is `matched: 3`, `ledger_executions: 3`,
   `broker_orders: 3`, `breaks: []`, `ok: true`; journal chain OK. ClickHouse
   `decision_ledger` still falls back to JSONL (`UNKNOWN_TABLE`).
+- 2026-11-24 s1.1 session: `paper session on 24 November` (`reused: false` on
+  the first attempt at 09:32 ET) **aborted before any decision** with
+  `EXECUTION_BUSY` — the paper-execution flock (`data/decision_ledger.paper.lock`)
+  is held by a stale 2026-11-23 paper run (started 2026-11-23 23:18,
+  wedged inside the submission critical section for ~23 h). Preconditions were
+  otherwise green: OpenD up, `US_REGULAR` session, and the 2026-11-20 order
+  `3120535` still `status=4` (FILLED_ALL, `cum_qty` 237, `avg_fill_price`
+  139.04). No order was submitted (no broker order, no SQLite submission row);
+  re-running returns the same run with `reused: true`, `decisions: 0`,
+  `executions: []`. Reconciliation at 14:33 UTC: `matched: 0`,
+  `ledger_executions: 0`, `broker_orders: 3`,
+  `breaks: ["broker orders missing from ledger: ['3116213', '3117694', '3120535']"]`,
+  `ok: false` — ClickHouse `decision_ledger` is now reachable but empty
+  (`row_count` 0), so `list_decisions` returns `[]` instead of falling back to
+  the JSONL that holds the three execution rows. Nothing was modified to clear
+  either condition.
+- 2026-11-25 s1.1 session: **no session ran and no order was submitted**. The
+  gate was met — the 2026-11-20 order `3120535` re-verified `FILLED_ALL`
+  (`cum_qty` 237, `avg_fill_price` 139.04) through the local SIMULATE client at
+  14:42 UTC, OpenD up on 11111, US regular session open. By the time the run
+  launched, however, the wall clock had advanced to 2026-11-26 03:24 ET
+  (08:24 UTC), so `latest_session_date()` resolved to `2026-11-26` — a US market
+  holiday (Thanksgiving, market closed) — and the run was stopped immediately.
+  The launcher had briefly started `paper session on 26 November`: journal
+  seq 510–514 only (`run_started`, NVDA dataset/technical/sentiment/evaluation
+  net 0.3339), **no decision or execution event and no broker order**. Its run
+  record remains `running` under the idempotency key (2026-11-26, s1.1, paper),
+  so any later 11-26 launch would return `reused: true`. Reconciliation at
+  08:25 UTC: `matched: 0`, `ledger_executions: 0`, `broker_orders: 3`,
+  `breaks: ["broker orders missing from ledger: ['3116213', '3117694',
+  '3120535']"]`, `ok: false` — the same ClickHouse-reachable-but-empty
+  `decision_ledger` condition as 2026-11-24; nothing was modified to clear it.
 
 ### Strategy change log
 

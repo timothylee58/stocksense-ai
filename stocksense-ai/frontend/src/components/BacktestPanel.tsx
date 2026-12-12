@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine } from "recharts";
 import { motion } from "framer-motion";
 import { BarChart3, RefreshCw } from "lucide-react";
-import { Skeleton, SkeletonLine } from "@/components/ui/Skeleton";
+import { Skeleton } from "@/components/ui/Skeleton";
 import { Badge } from "@/components/ui/Badge";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
@@ -44,15 +44,21 @@ function MetricCell({ label, value, color }: { label: string; value: string; col
 }
 
 // Custom tooltip for equity curve
-function EqTooltip({ active, payload, label }: any) {
+type TooltipEntry = { dataKey?: string | number; value?: number | string };
+
+function EqTooltip({ active, payload, label }: {
+  active?: boolean;
+  payload?: TooltipEntry[];
+  label?: string | number;
+}) {
   if (!active || !payload?.length) return null;
-  const strat = payload.find((p: any) => p.dataKey === "strategy");
-  const bench = payload.find((p: any) => p.dataKey === "benchmark");
+  const strat = payload.find((p) => p.dataKey === "strategy");
+  const bench = payload.find((p) => p.dataKey === "benchmark");
   return (
     <div className="rounded px-3 py-2" style={{ background: "rgba(246,244,239,0.95)", border: "1px solid rgba(66,81,168,0.2)", fontSize: 11 }}>
       <div className="mono" style={{ color: "#9C978D", marginBottom: 4 }}>{label}</div>
-      {strat && <div className="mono" style={{ color: "#1F5E46" }}>Strategy: {((strat.value - 1) * 100).toFixed(2)}%</div>}
-      {bench && <div className="mono" style={{ color: "#4251A8" }}>Benchmark: {((bench.value - 1) * 100).toFixed(2)}%</div>}
+      {strat && <div className="mono" style={{ color: "#1F5E46" }}>Strategy: {((Number(strat.value) - 1) * 100).toFixed(2)}%</div>}
+      {bench && <div className="mono" style={{ color: "#4251A8" }}>Benchmark: {((Number(bench.value) - 1) * 100).toFixed(2)}%</div>}
     </div>
   );
 }

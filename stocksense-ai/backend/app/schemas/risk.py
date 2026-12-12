@@ -27,11 +27,13 @@ class PortfolioPosition(BaseModel):
 
 
 class PortfolioSnapshot(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     account_id: str = ""
     equity: float = Field(gt=0)
     cash: float = Field(ge=0)
-    day_pnl: float = 0.0
-    peak_equity: float = 0.0
+    day_pnl: float | None = Field(default=None, allow_inf_nan=False)
+    peak_equity: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     positions: list[PortfolioPosition] = Field(default_factory=list)
 
     def position_for(self, ticker: str) -> PortfolioPosition:
@@ -125,8 +127,8 @@ class RiskDecision(BaseModel):
     projected_position_pct: float = 0.0
     projected_gross_pct: float = 0.0
     cash_after: float = 0.0
-    day_pnl_pct: float = 0.0
-    drawdown_pct: float = 0.0
+    day_pnl_pct: float | None = None
+    drawdown_pct: float | None = None
     evaluated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -148,3 +150,6 @@ class OrderExecution(BaseModel):
     message: str = ""
     dry_run: bool = True
     executed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    filled_quantity: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    filled_price: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    filled_at: datetime | None = None

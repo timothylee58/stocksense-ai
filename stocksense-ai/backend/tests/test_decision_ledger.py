@@ -15,7 +15,8 @@ def _decision(kill=False):
         model_version="xgb-v1",
         idempotency_key="idem-1",
     )
-    portfolio = PortfolioSnapshot(account_id="TEST", equity=100_000.0, cash=100_000.0)
+    portfolio = PortfolioSnapshot(account_id="TEST", equity=100_000.0, cash=100_000.0,
+                                  day_pnl=0.0, peak_equity=100_000.0)
     return evaluate_order(
         "decision-1", intent, portfolio, RiskLimits(),
         KillSwitchState(enabled=kill, reason="test"),

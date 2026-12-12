@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { useMotionValue, useSpring, useTransform, MotionValue } from "framer-motion";
 
 export function useAnimatedNumber(target: number, decimals = 2): MotionValue<string> {

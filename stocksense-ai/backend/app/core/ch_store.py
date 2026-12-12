@@ -245,6 +245,7 @@ def ch_write_backtest(ticker: str, result: dict) -> None:
     try:
         m = result.get("metrics", {})
         period = result.get("test_period", {})
+        prov = result.get("provenance") or {}
         row = {
             "ticker":            ticker,
             "run_at":            datetime.utcnow(),
@@ -260,9 +261,15 @@ def ch_write_backtest(ticker: str, result: dict) -> None:
             "win_rate":          _safe_float(m.get("win_rate")),
             "n_trades":          _safe_int(m.get("n_trades")),
             "annualised_return": _safe_float(m.get("annualised_return")),
+            "model_sha256":      str(prov.get("model_sha256") or ""),
+            "model_source":      str(prov.get("model_source") or "unknown"),
+            "model_n_features":  _safe_int(prov.get("model_n_features")),
         }
         client.insert_df("backtest_results", pd.DataFrame([row]))
-        logger.info("CH write backtest %s (sharpe=%.2f)", ticker, row["sharpe_ratio"])
+        logger.info(
+            "CH write backtest %s (sharpe=%.2f model=%s/%s)",
+            ticker, row["sharpe_ratio"], row["model_source"], row["model_sha256"][:8] or "none",
+        )
     except Exception as exc:
         logger.warning("CH write backtest %s: %s", ticker, exc)
 

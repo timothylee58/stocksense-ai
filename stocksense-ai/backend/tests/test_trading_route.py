@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.api.routes import trading
 from app.schemas.risk import KillSwitchState
-from app.services import decision_ledger, paper_broker
+from app.services import decision_ledger, paper_broker, paper_execution, risk_gate
 
 
 def _client(monkeypatch, tmp_path):
@@ -26,7 +26,6 @@ def _client(monkeypatch, tmp_path):
     )
 
     state = KillSwitchState()
-    used: set[str] = set()
 
     async def fake_get_kill_switch():
         return state
@@ -36,19 +35,14 @@ def _client(monkeypatch, tmp_path):
         state = KillSwitchState(enabled=enabled, reason=reason, actor=actor)
         return state
 
-    async def fake_claim(key):
-        if key in used:
-            return False
-        used.add(key)
-        return True
-
     monkeypatch.setattr(trading, "get_kill_switch", fake_get_kill_switch)
     monkeypatch.setattr(trading, "set_kill_switch", fake_set_kill_switch)
-    monkeypatch.setattr(trading, "_claim_idempotency", fake_claim)
+    monkeypatch.setattr(risk_gate, "get_kill_switch", fake_get_kill_switch)
+    monkeypatch.setattr(paper_execution, "get_settings", decision_ledger.get_settings)
 
     app = FastAPI()
     app.include_router(trading.router, prefix="/api")
-    return TestClient(app)
+    return TestClient(app, headers={"X-Admin-Token": "test-admin"})
 
 
 def _order(**overrides):
@@ -80,7 +74,9 @@ def test_duplicate_idempotency_key_is_blocked(monkeypatch, tmp_path):
     client = _client(monkeypatch, tmp_path)
     assert client.post("/api/trading/orders", json=_order()).json()["execution"]["status"] == "filled"
     second = client.post("/api/trading/orders", json=_order()).json()
-    assert second["execution"]["status"] == "duplicate_blocked"
+    assert second["execution"]["status"] == "filled"
+    assert second["reused"] is True
+    assert len(paper_broker.list_demo_orders()) == 1
 
 
 def test_kill_switch_blocks_buy_but_allows_sell(monkeypatch, tmp_path):

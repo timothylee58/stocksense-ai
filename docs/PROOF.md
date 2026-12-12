@@ -220,6 +220,8 @@ regular session.
 | --- | --- | --- | --- | --- |
 | 2026-11-19 | `run-2026-11-19-paper-2904c7d8` | NVDA BUY 230 @ 150.96 LIMIT, order `3117694` | FILLED_ALL, `cum_qty` 230, `avg_fill_price` 150.93 | matched 2 / ledger_executions 2 / broker_orders 2 / breaks [] / ok |
 | 2026-11-20 | `run-2026-11-20-paper-ee416fa9` | NVDA BUY 237 @ 139.09 LIMIT, order `3120535`; TSLA BUY 135 @ 369.125 rejected at submission on price precision (three decimals), no order | FILLED_ALL, `cum_qty` 237, `avg_fill_price` 139.04 | matched 3 / ledger_executions 3 / broker_orders 3 / breaks [] / ok |
+| 2026-11-24 | `paper session on 24 November` | no execution — session aborted `EXECUTION_BUSY` (flock held by a stale 2026-11-23 paper run); no order submitted | none — no order | matched 0 / ledger_executions 0 / broker_orders 3 / breaks 1 (all 3 broker orders untracked: ClickHouse `decision_ledger` reachable but empty, JSONL fallback not taken) / ok false |
+| 2026-11-25 | none — no s1.1 session ran; the clock had reached 2026-11-26 03:24 ET (Thanksgiving, market closed) when the run launched, so `latest_session_date()` resolved to 2026-11-26 | no execution — no order submitted; the launcher briefly started `paper session on 26 November` (journal seq 510–514, NVDA evaluation only) and it was stopped before any decision | none — no order | matched 0 / ledger_executions 0 / broker_orders 3 / breaks 1 (same empty-ClickHouse-ledger break as 11-24) / ok false |
 
 The ledger row remains `submitted` for 2026-11-19 (the known gap — terminal
 fill state is read from the broker). Journal chain OK. SIMULATE position after

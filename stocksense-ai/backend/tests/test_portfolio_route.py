@@ -53,7 +53,8 @@ def _decision(intent, kill=False):
     return evaluate_order(
         "decision-1",
         intent,
-        PortfolioSnapshot(account_id="DEMO-PAPER", equity=100_000.0, cash=100_000.0),
+        PortfolioSnapshot(account_id="DEMO-PAPER", equity=100_000.0, cash=100_000.0,
+                          day_pnl=0.0, peak_equity=100_000.0),
         RiskLimits(),
         KillSwitchState(enabled=kill, reason="test"),
     )

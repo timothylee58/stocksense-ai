@@ -38,10 +38,10 @@ async def _stale_summary(code: str, message: str) -> dict:
     equity = float(point["equity"]) if point else None
     cash = float(point["cash"]) if point else None
     market_value = float(point["market_value"]) if point else None
-    day_pnl = float(point["day_pnl"]) if point else None
+    day_pnl = float(point["day_pnl"]) if point and point.get("day_pnl") is not None else None
     baseline_equity = float(baseline["equity"]) if baseline else None
     total_pnl = equity - baseline_equity if equity is not None and baseline_equity is not None else None
-    prior = equity - day_pnl if point else None
+    prior = equity - day_pnl if equity is not None and day_pnl is not None else None
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "demo": settings.demo_mode,
@@ -102,8 +102,8 @@ async def portfolio_summary():
     market_value = round(sum(float(p.market_value) for p in portfolio.positions), 2)
     baseline_equity = float(baseline["equity"]) if baseline else equity
     total_pnl = round(equity - baseline_equity, 2)
-    day_pnl = float(portfolio.day_pnl)
-    prior_equity = max(equity - day_pnl, 1e-9)
+    day_pnl = float(portfolio.day_pnl) if portfolio.day_pnl is not None else None
+    prior_equity = equity - day_pnl if day_pnl is not None else None
 
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -113,8 +113,8 @@ async def portfolio_summary():
             "equity": round(equity, 2),
             "cash": round(cash, 2),
             "market_value": market_value,
-            "day_pnl": round(day_pnl, 2),
-            "day_pnl_pct": round(day_pnl / prior_equity * 100.0, 4),
+            "day_pnl": round(day_pnl, 2) if day_pnl is not None else None,
+            "day_pnl_pct": round(day_pnl / prior_equity * 100.0, 4) if prior_equity and prior_equity > 0 else None,
             "baseline_equity": round(baseline_equity, 2),
             "total_pnl": total_pnl,
             "total_return_pct": round(total_pnl / max(baseline_equity, 1e-9) * 100.0, 4),

@@ -20,7 +20,10 @@ import numpy as np
 import pandas as pd
 import xgboost as xgb
 
+from app.core.model_provenance import artifact_provenance
+from app.services import feature_service
 from app.services.feature_service import build_feature_matrix, build_target_series
+from app.services.isolation_forest import predict_anomalies
 
 logger = logging.getLogger(__name__)
 
@@ -51,10 +54,32 @@ def run_backtest(
 
     model = xgb.XGBClassifier()
     model.load_model(mp)
+    prov = artifact_provenance(mp)
+
+    # Serving runs Stage 1 before Stage 2 (pipeline_service.py), and the saved
+    # artefact's width was fixed at training time — the backtest must build the
+    # same vector or it measures a pipeline that never runs.
+    df = predict_anomalies(df, ticker)
+
+    expected = model.get_booster().num_features()
+    requested = list(feature_service.DIRECTION_FEATURES)
+    missing = [f for f in requested if f not in df.columns]
+    if missing:
+        raise ValueError(
+            f"Backtest feature vector is missing {missing}; the saved model expects "
+            f"{expected} columns"
+        )
 
     # Feature matrix and targets — chronologically aligned
     X = build_feature_matrix(df, include_anomaly=True).fillna(0)
     close = df["Close"].squeeze()
+
+    if X.shape[1] != expected:
+        extra = [f for f in X.columns if f not in requested]
+        raise ValueError(
+            f"Backtest built {X.shape[1]} features but the saved model for {ticker} "
+            f"expects {expected}; unrecognised columns: {extra or 'none'}"
+        )
 
     # Both X and close must be same length; X already drops the last target-less row
     X = X.iloc[:-1]
@@ -139,4 +164,5 @@ def run_backtest(
         },
         "equity_curve": equity_curve,
         "position_logic": "long-only: hold when P(UP) > 0.5, flat otherwise",
+        "provenance": prov,
     }

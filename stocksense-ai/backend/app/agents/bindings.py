@@ -79,8 +79,41 @@ class AgentBindings:
     async def open_orders(self, agent_id: str) -> list[dict]:
         raise NotImplementedError
 
+    async def safety_account(self) -> dict:
+        raise NotImplementedError
+
+    async def current_orders(self) -> list[dict]:
+        """Internal coordinator read, not an agent-granted tool."""
+        raise NotImplementedError
+
     async def place_order(self, agent_id: str, intent: OrderIntent, decision_id: str) -> OrderExecution:
         raise NotImplementedError
+
+
+class RuntimePaperBroker:
+    """Coordinator adapter; all agent tool checks remain in place."""
+    def __init__(self, bindings: AgentBindings, decision_id: str):
+        self.bindings = bindings
+        self.decision_id = decision_id
+
+    async def account_status(self):
+        require_tool("risk_reviewer", "sim_trade_account_list")
+        return await self.bindings.safety_account()
+
+    async def portfolio(self):
+        require_tool("risk_reviewer", "sim_trade_account_list")
+        return await self.bindings.portfolio("risk_reviewer")
+
+    async def current_orders(self):
+        return await self.bindings.current_orders()
+
+    async def history_orders(self):
+        require_tool("auditor", "sim_trade_history_order_list")
+        return await self.bindings.open_orders("auditor")
+
+    async def execute(self, intent):
+        require_tool("executor", "sim_trade_input_order")
+        return await self.bindings.place_order("executor", intent, self.decision_id)
 
 
 class LocalBindings(AgentBindings):
@@ -184,6 +217,12 @@ class LocalBindings(AgentBindings):
     async def open_orders(self, agent_id: str) -> list[dict]:
         require_tool(agent_id, "sim_trade_history_order_list")
         return await asyncio.to_thread(paper_broker.list_orders)
+
+    async def safety_account(self) -> dict:
+        return await asyncio.to_thread(paper_broker.account_status)
+
+    async def current_orders(self) -> list[dict]:
+        return await asyncio.to_thread(paper_broker.current_orders)
 
     async def place_order(self, agent_id: str, intent: OrderIntent, decision_id: str) -> OrderExecution:
         require_tool(agent_id, "sim_trade_input_order")

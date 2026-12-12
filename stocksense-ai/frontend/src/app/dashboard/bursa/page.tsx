@@ -211,7 +211,7 @@ function QuoteDetail({ quote }: { quote: BursaStock }) {
       style={{ background: "#FBFAF6", border: "1px solid rgba(23,25,30,0.08)" }}
     >
       <div className="mono mb-3" style={{ fontSize: 9, color: "rgba(31,94,70,0.4)", letterSpacing: "0.2em" }}>
-        // LIVE QUOTE
+        {"// LIVE QUOTE"}
       </div>
       <div className="flex items-end gap-3 mb-4">
         <span className="orb font-black" style={{ fontSize: 26, color: col, lineHeight: 1 }}>
@@ -256,7 +256,7 @@ function PredictionCard({ pred }: { pred: BursaPrediction }) {
       style={{ background: "#FBFAF6", border: "1px solid rgba(23,25,30,0.08)" }}
     >
       <div className="mono" style={{ fontSize: 9, color: "rgba(31,94,70,0.4)", letterSpacing: "0.2em" }}>
-        // ML PREDICTION
+        {"// ML PREDICTION"}
       </div>
       {/* Direction + Confidence */}
       <div className="flex items-center gap-4">
@@ -450,7 +450,7 @@ export default function BursaSensPage() {
           <div className="flex items-center gap-2 mb-2">
             <Zap size={10} style={{ color: "#8A6430" }} />
             <span className="mono" style={{ fontSize: 9, color: "#9C978D", letterSpacing: "0.15em" }}>
-              // TOP MOVERS
+              {"// TOP MOVERS"}
             </span>
           </div>
           <div className="flex gap-2 overflow-x-auto pb-1">
@@ -549,7 +549,7 @@ export default function BursaSensPage() {
               <div className="flex items-center gap-2 mb-3">
                 <Activity size={10} style={{ color: "#1F5E46" }} />
                 <span className="mono" style={{ fontSize: 9, color: "rgba(31,94,70,0.4)", letterSpacing: "0.2em" }}>
-                  // SECTOR HEATMAP
+                  {"// SECTOR HEATMAP"}
                 </span>
               </div>
               {loadingMkt ? (

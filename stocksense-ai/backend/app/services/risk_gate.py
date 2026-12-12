@@ -9,10 +9,11 @@ remain allowed so the book can be flattened.
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
 
-from app.core.redis_client import cache_get, get_redis
+from app.core.redis_client import get_redis
 from app.schemas.risk import (
     KillSwitchState,
     OrderIntent,
@@ -43,8 +44,13 @@ MAX_DRAWDOWN_BREACHED = "MAX_DRAWDOWN_BREACHED"
 MAX_OPEN_POSITIONS_EXCEEDED = "MAX_OPEN_POSITIONS_EXCEEDED"
 POSITION_NOT_HELD = "POSITION_NOT_HELD"
 
-# In-process fallback when Redis is unavailable.
-_memory_kill_switch = KillSwitchState()
+RISK_STATE_UNAVAILABLE = "RISK_STATE_UNAVAILABLE"
+RISK_HISTORY_UNAVAILABLE = "RISK_HISTORY_UNAVAILABLE"
+
+
+class RiskStateUnavailable(RuntimeError):
+    def __init__(self):
+        super().__init__(RISK_STATE_UNAVAILABLE)
 
 _NON_US_PREFIXES = ("MY.", "HK.", "SG.", "SH.", "SZ.", "CA.")
 _NON_US_SUFFIXES = (".KL", ".HK", ".SI", ".SG", ".SS", ".SZ", ".BJ", ".TO", ".V")
@@ -75,6 +81,9 @@ def evaluate_order(
     gross_before = sum(abs(p.market_value) for p in portfolio.positions)
     notional = round(intent.quantity * intent.price, 2)
     is_buy = intent.side == OrderSide.BUY
+    day_pnl_pct = portfolio.day_pnl / equity if portfolio.day_pnl is not None else None
+    peak = portfolio.peak_equity
+    drawdown_pct = max(0.0, (peak - equity) / peak) if peak is not None else None
     checks: list[RiskCheck] = []
 
     checks.append(_check(
@@ -159,22 +168,22 @@ def evaluate_order(
                 f"{buffer_after:.1%} vs floor {limits.min_cash_buffer_pct:.1%}",
             ))
 
-        day_pnl_pct = portfolio.day_pnl / equity
         checks.append(_check(
-            "daily_loss",
-            day_pnl_pct > -limits.max_daily_loss_pct,
-            DAILY_LOSS_LIMIT_BREACHED,
-            f"{day_pnl_pct:.2%} vs limit -{limits.max_daily_loss_pct:.2%}",
+            "risk_history", day_pnl_pct is not None and drawdown_pct is not None,
+            RISK_HISTORY_UNAVAILABLE, "verified daily P&L and historical peak required",
         ))
-
-        peak = portfolio.peak_equity or equity
-        drawdown_pct = max(0.0, (peak - equity) / peak)
-        checks.append(_check(
-            "drawdown",
-            drawdown_pct < limits.max_drawdown_pct,
-            MAX_DRAWDOWN_BREACHED,
-            f"{drawdown_pct:.1%} vs limit {limits.max_drawdown_pct:.1%}",
-        ))
+        if day_pnl_pct is not None:
+            checks.append(_check(
+                "daily_loss", day_pnl_pct > -limits.max_daily_loss_pct,
+                DAILY_LOSS_LIMIT_BREACHED,
+                f"{day_pnl_pct:.2%} vs limit -{limits.max_daily_loss_pct:.2%}",
+            ))
+        if drawdown_pct is not None:
+            checks.append(_check(
+                "drawdown", drawdown_pct < limits.max_drawdown_pct,
+                MAX_DRAWDOWN_BREACHED,
+                f"{drawdown_pct:.1%} vs limit {limits.max_drawdown_pct:.1%}",
+            ))
 
         open_positions = sum(1 for p in portfolio.positions if p.quantity > 0)
         adding_new_name = held.quantity <= 0
@@ -188,9 +197,6 @@ def evaluate_order(
         projected_gross_pct = max(0.0, gross_before - notional) / equity
         projected_position_pct = max(0.0, abs(held.market_value) - notional) / equity
         cash_after = portfolio.cash + notional
-        day_pnl_pct = portfolio.day_pnl / equity
-        peak = portfolio.peak_equity or equity
-        drawdown_pct = max(0.0, (peak - equity) / peak)
         checks.append(_check(
             "position_held",
             intent.quantity <= held.quantity,
@@ -211,33 +217,32 @@ def evaluate_order(
         projected_position_pct=round(projected_position_pct, 6),
         projected_gross_pct=round(projected_gross_pct, 6),
         cash_after=round(cash_after, 2),
-        day_pnl_pct=round(day_pnl_pct, 6),
-        drawdown_pct=round(drawdown_pct, 6),
+        day_pnl_pct=round(day_pnl_pct, 6) if day_pnl_pct is not None else None,
+        drawdown_pct=round(drawdown_pct, 6) if drawdown_pct is not None else None,
     )
 
 
 async def get_kill_switch() -> KillSwitchState:
-    cached = await cache_get(KILL_SWITCH_KEY)
-    if cached:
-        try:
-            return KillSwitchState.model_validate(cached)
-        except Exception:
-            logger.warning("Ignoring malformed kill-switch payload")
-    return _memory_kill_switch
+    try:
+        raw = await get_redis().get(KILL_SWITCH_KEY)
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or type(payload.get("enabled")) is not bool:
+            raise ValueError("missing or non-boolean enabled")
+        return KillSwitchState.model_validate_json(raw, strict=True)
+    except Exception as exc:
+        raise RiskStateUnavailable() from exc
 
 
 async def set_kill_switch(enabled: bool, reason: str, actor: str) -> KillSwitchState:
-    global _memory_kill_switch
     state = KillSwitchState(
         enabled=enabled,
         reason=reason.strip(),
         actor=actor.strip(),
         updated_at=datetime.now(timezone.utc),
     )
-    _memory_kill_switch = state
     try:
-        r = get_redis()
-        await r.set(KILL_SWITCH_KEY, state.model_dump_json())
+        if not await get_redis().set(KILL_SWITCH_KEY, state.model_dump_json()):
+            raise RuntimeError("write not acknowledged")
     except Exception as exc:
-        logger.warning("Kill switch persisted in memory only: %s", exc)
+        raise RiskStateUnavailable() from exc
     return state

@@ -16,6 +16,7 @@ from sklearn.preprocessing import LabelEncoder
 from xgboost import XGBClassifier
 
 from app.core.config import get_settings
+from app.core.model_coverage import ModelInputError, require_model_bundle
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -110,46 +111,30 @@ def train_xgb(df: pd.DataFrame, ticker: str) -> dict:
 def predict_xgb(df: pd.DataFrame, ticker: str) -> tuple[str, float]:
     """
     Returns (signal, confidence) using the last row of features.
-    Falls back to rule-based signal if no model found.
+    Requires a complete trained forecast bundle and usable model inputs.
     """
+    ticker = require_model_bundle(settings.models_dir, "forecast", ticker)
     path = _model_path(ticker)
-    if not path.exists():
-        return _rule_based_signal(df)
 
     checkpoint = joblib.load(path)
     model: XGBClassifier = checkpoint["model"]
     le: LabelEncoder = checkpoint["label_encoder"]
 
-    feat = _build_features(df)
-    last_row = feat.iloc[[-1]][FEATURE_COLS].ffill().bfill()
+    if len(df) < 2 or not {"Close", "Volume"}.issubset(df.columns):
+        raise ModelInputError("forecast", ticker)
+    try:
+        feat = _build_features(df)
+        last_row = feat.iloc[[-1]][FEATURE_COLS].ffill().bfill()
+        values = last_row.to_numpy(dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        raise ModelInputError("forecast", ticker) from None
+    # XGBoost supports partial missing values, but not an entirely absent row.
+    if np.isnan(values).all() or np.isinf(values).any():
+        raise ModelInputError("forecast", ticker)
 
-    if last_row.isnull().all(axis=None):
-        return _rule_based_signal(df)
-
-    proba = model.predict_proba(last_row.values)[0]
+    proba = model.predict_proba(values)[0]
     pred_idx = int(np.argmax(proba))
     signal = le.inverse_transform([pred_idx])[0]
     confidence = float(proba[pred_idx])
 
     return signal, confidence
-
-
-def _rule_based_signal(df: pd.DataFrame) -> tuple[str, float]:
-    """Deterministic fallback using RSI + MACD."""
-    last = df.iloc[-1]
-    rsi = last.get("rsi", 50) if hasattr(last, "get") else getattr(last, "rsi", 50)
-    macd = last.get("macd", 0) if hasattr(last, "get") else getattr(last, "macd", 0)
-    macd_sig = last.get("macd_signal", 0) if hasattr(last, "get") else getattr(last, "macd_signal", 0)
-
-    try:
-        rsi = float(rsi)
-        macd = float(macd)
-        macd_sig = float(macd_sig)
-    except (TypeError, ValueError):
-        return "HOLD", 0.50
-
-    if rsi < 35 and macd > macd_sig:
-        return "BUY", 0.62
-    if rsi > 65 and macd < macd_sig:
-        return "SELL", 0.62
-    return "HOLD", 0.55

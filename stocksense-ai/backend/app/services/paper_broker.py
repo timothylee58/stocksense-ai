@@ -59,6 +59,13 @@ def list_orders(limit: int = 200) -> list[dict]:
     return moomoo.list_paper_orders(limit)
 
 
+def current_orders() -> list[dict]:
+    if get_settings().demo_mode:
+        with _demo_lock:
+            return [dict(o) for o in _demo_orders]
+    return moomoo.list_current_paper_orders()
+
+
 def _demo_execute(intent: OrderIntent) -> OrderExecution:
     global _demo_cash
     notional = intent.quantity * intent.price
@@ -86,7 +93,10 @@ def _demo_execute(intent: OrderIntent) -> OrderExecution:
             "quantity": float(intent.quantity),
             "price": float(intent.price),
             "status": "filled",
-            "remark": f"stocksense:{(intent.idempotency_key or intent.strategy_id or 'manual')[:48]}",
+            "remark": moomoo.order_remark(intent.idempotency_key),
+            "filled_quantity": intent.quantity,
+            "filled_price": intent.price,
+            "filled_at": datetime.now(timezone.utc).isoformat(),
             "ts": datetime.now(timezone.utc).isoformat(),
         })
     return OrderExecution(
@@ -94,6 +104,9 @@ def _demo_execute(intent: OrderIntent) -> OrderExecution:
         order_id=order_id,
         message="local simulation fill at requested price; no broker order sent",
         dry_run=False,
+        filled_quantity=intent.quantity,
+        filled_price=intent.price,
+        filled_at=datetime.now(timezone.utc),
     )
 
 
@@ -122,6 +135,8 @@ def get_portfolio() -> PortfolioSnapshot:
 
 
 def execute_order(intent: OrderIntent) -> OrderExecution:
+    if intent.dry_run:
+        return OrderExecution(status="dry_run", message="no order sent")
     if get_settings().demo_mode:
         return _demo_execute(intent)
     return moomoo.place_paper_order(intent)

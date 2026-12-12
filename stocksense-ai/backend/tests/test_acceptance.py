@@ -28,7 +28,7 @@ from app.schemas.risk import (
     PortfolioSnapshot,
     RiskLimits,
 )
-from app.services import decision_ledger, paper_broker
+from app.services import decision_ledger, paper_broker, paper_execution, risk_gate
 from app.services.risk_gate import evaluate_order
 
 NOW = datetime.now(timezone.utc)
@@ -162,22 +162,15 @@ def _route_client(monkeypatch, tmp_path, *, ledger_store: str = "jsonl") -> Test
     async def fake_get_kill_switch():
         return KillSwitchState()
 
-    used: set[str] = set()
-
-    async def fake_claim(key: str) -> bool:
-        if key in used:
-            return False
-        used.add(key)
-        return True
-
     monkeypatch.setattr(trading, "get_kill_switch", fake_get_kill_switch)
-    monkeypatch.setattr(trading, "_claim_idempotency", fake_claim)
+    monkeypatch.setattr(risk_gate, "get_kill_switch", fake_get_kill_switch)
+    monkeypatch.setattr(paper_execution, "get_settings", decision_ledger.get_settings)
     if ledger_store == "unavailable":
         monkeypatch.setattr(decision_ledger, "record_decision", lambda decision, actor: "unavailable")
 
     app = FastAPI()
     app.include_router(trading.router, prefix="/api")
-    return TestClient(app)
+    return TestClient(app, headers={"X-Admin-Token": "test"})
 
 
 # A1 ---------------------------------------------------------------------
@@ -294,7 +287,8 @@ def test_a08_ledger_unavailable_fails_closed(monkeypatch, tmp_path):
 
     assert payload["decision"]["approved"] is True
     assert payload["execution"]["status"] == "failed"
-    assert "fail-closed" in payload["execution"]["message"]
+    assert payload["audit_repair_needed"] is True
+    assert paper_broker.list_demo_orders() == []
     assert not (tmp_path / "ledger.jsonl").exists()
 
 
@@ -307,7 +301,8 @@ def test_a09_duplicate_order_is_blocked(monkeypatch, tmp_path):
     assert first["execution"]["status"] == "filled"
 
     second = client.post("/api/trading/orders", json=body).json()
-    assert second["execution"]["status"] == "duplicate_blocked"
+    assert second["execution"] == first["execution"]
+    assert len(paper_broker.list_demo_orders()) == 1
 
 
 # A10 --------------------------------------------------------------------
@@ -322,7 +317,9 @@ def test_a10_broker_remark_stamps_decision_id(monkeypatch):
     assert execution.order_id == "3116213"
 
     sent = ctx.placed[-1]
-    assert sent["remark"] == "stocksense:dec-42"
+    assert sent["remark"].startswith("stocksense:")
+    assert len(sent["remark"]) <= 64
+    assert trade_client.order_remark("same-prefix-" * 10 + "a") != trade_client.order_remark("same-prefix-" * 10 + "b")
     assert sent["trd_env"] == "SIMULATE"
     assert sent["acc_id"] == 1193367  # resolved from settings, never from the order payload
     assert sent["order_type"] == "NORMAL"
@@ -358,7 +355,11 @@ def test_a12_shorting_disabled():
 
 
 # A13 --------------------------------------------------------------------
-def test_a13_confidence_bounded_and_no_logits(monkeypatch):
+def test_a13_confidence_bounded_and_no_logits(monkeypatch, tmp_path):
+    monkeypatch.setattr(predictor.settings, "models_dir", str(tmp_path))
+    for suffix in ("lstm.pt", "lstm_scaler.pkl", "xgb.pkl"):
+        (tmp_path / f"AAPL_{suffix}").write_bytes(b"inventory only; never deserialize")
+
     async def fake_fetch(_ticker):
         return _frame()
 

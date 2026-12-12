@@ -1,11 +1,9 @@
-"""
-WebSocket endpoint: streams live price updates for a ticker.
-60s during market hours, 300s otherwise.
-"""
+"""Periodically report Yahoo daily closes, not real-time trade quotes."""
 
 import asyncio
 import logging
-from datetime import datetime
+import math
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
@@ -30,7 +28,15 @@ async def ws_ticker(websocket: WebSocket, ticker: str):
     try:
         while True:
             price = await get_latest_price(t)
-            await websocket.send_json({"ticker": t, "price": round(price, 2), "ts": datetime.utcnow().isoformat()})
+            available = math.isfinite(price) and price > 0
+            await websocket.send_json({
+                "ticker": t,
+                "price": round(price, 2) if available else None,
+                "source": "yfinance",
+                "frequency": "daily",
+                "status": "delayed" if available else "unavailable",
+                "ts": datetime.now(timezone.utc).isoformat(),
+            })
             interval = 60 if _is_market_hours() else 300
             await asyncio.sleep(interval)
     except WebSocketDisconnect:
